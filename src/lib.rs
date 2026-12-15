@@ -4260,16 +4260,21 @@ impl OutcomeLedger for MemoryOutcomeLedger {
     }
 }
 
+#[derive(Default)]
 pub struct Ed25519AuthorityVerifier {
     issuers: BTreeMap<(String, String), (String, VerifyingKey)>,
 }
 
 impl Ed25519AuthorityVerifier {
-    pub fn new(
-        keys: impl IntoIterator<Item = (String, String, String, VerifyingKey)>,
+    /// Accept Ed25519 public keys from either dalek 2 or 3. Use `default()` for an empty keyring.
+    pub fn new<K: AsRef<[u8]>>(
+        keys: impl IntoIterator<Item = (String, String, String, K)>,
     ) -> Result<Self, ProtocolError> {
         let mut issuers = BTreeMap::new();
         for (issuer, key_id, policy_generation, key) in keys {
+            let key = VerifyingKey::try_from(key.as_ref()).map_err(|_| {
+                ProtocolError::InvalidRequest("invalid authority keyring".to_string())
+            })?;
             if !valid_identifier(&issuer)
                 || !valid_identifier(&key_id)
                 || !valid_identifier(&policy_generation)

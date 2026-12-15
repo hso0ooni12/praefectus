@@ -17,7 +17,7 @@ Look for `"ok":true`. Check `data.permissions` and `data.supported_actions` to s
 
 ## Try the Rust library
 
-In your Rust project, run `cargo add praefectus`. When upgrading from 0.9 to 0.10, update your direct `ed25519-dalek` dependency to version 3 if you pass `VerifyingKey` values to `Ed25519AuthorityVerifier`.
+In your Rust project, run `cargo add praefectus`. Version 0.9.1 accepts `VerifyingKey` values from `ed25519-dalek` 2 and 3. For an empty keyring, use `Ed25519AuthorityVerifier::default()` instead of `new([])` because Rust needs a key type to infer the latter.
 
 To try the CLI and library without installing either, run these commands from the Praefectus repository root:
 

@@ -442,6 +442,20 @@ fn contended_execution_lock_respects_cancellation() {
 }
 
 #[test]
+fn authority_keyring_rejects_truncated_public_keys() {
+    let bytes = signing_key().verifying_key().to_bytes();
+    assert!(matches!(
+        Ed25519AuthorityVerifier::new([(
+            "host-1".into(),
+            "key-1".into(),
+            "generation-1".into(),
+            &bytes[..31],
+        )]),
+        Err(ProtocolError::InvalidRequest(_))
+    ));
+}
+
+#[test]
 fn authority_keyring_rejects_duplicate_key_ids() {
     let key = signing_key().verifying_key();
     assert!(
@@ -1477,7 +1491,7 @@ fn untrusted_authority_is_denied_before_claim() {
     let engine = Engine::new(
         MockExecutor::new(),
         &ledger,
-        Ed25519AuthorityVerifier::new([]).expect("empty keyring must deny all authority"),
+        Ed25519AuthorityVerifier::default(),
     );
 
     assert!(matches!(
