@@ -656,12 +656,16 @@ fn validate_fence(
     Ok(NativePoint { x: *x, y: *y })
 }
 
+fn is_home(action: &Action) -> bool {
+    matches!(action, Action::Press { key, .. } if key == "home")
+}
+
 fn dynamic_input(action: &Action, enabled: bool) -> bool {
     enabled
         && (matches!(
             action,
             Action::Click { .. } | Action::TypeText { .. } | Action::Paste { .. }
-        ) || matches!(action, Action::Press { key, .. } if key == "home"))
+        ) || is_home(action))
 }
 
 fn validate_action_frame(
@@ -845,7 +849,13 @@ impl Executor for IphoneExecutor {
                 .is_none_or(|media| media.video.is_finished())
             {
                 device.media = None;
-                device.media = Some(Media::start(device).await?);
+                // Home is a consumer button, not a touch. If display streaming is
+                // refused, we can still send the first (and only) press via Indigo.
+                match Media::start(device).await {
+                    Ok(media) => device.media = Some(media),
+                    Err(_) if is_home(action) => {}
+                    Err(error) => return Err(error),
+                }
             }
             check_protocol_boundary(cancellation, deadline)?;
             perform(device, action, target, cancellation, deadline).await
@@ -1065,8 +1075,7 @@ async fn perform(
     deadline: i64,
 ) -> Result<(), ProtocolError> {
     // Open the required services before the final frame check. Home only needs Indigo.
-    let home = matches!(action, Action::Press { key, .. } if key == "home");
-    let touch: Option<UniversalHidServiceClient<Wire>> = if home {
+    let touch: Option<UniversalHidServiceClient<Wire>> = if is_home(action) {
         None
     } else {
         Some(
