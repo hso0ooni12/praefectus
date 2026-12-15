@@ -221,6 +221,18 @@ struct Inner {
 #[derive(Clone)]
 pub struct IphoneExecutor(Arc<Inner>);
 
+/// Connection work in progress, numbered for the native phone bridge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum IphoneConnectionStage {
+    ConnectingTcp = 1,
+    Handshake = 2,
+    VerifyingPairing = 3,
+    OpeningTunnel = 4,
+    ServiceDiscovery = 5,
+    OpeningCapture = 6,
+}
+
 fn service_error() -> ProtocolError {
     ProtocolError::Executor("iPhone service unavailable".into())
 }
@@ -233,23 +245,44 @@ impl IphoneExecutor {
     /// Call synchronous methods from a blocking host queue, not a Tokio worker.
     /// Setup only verifies existing pairing: it never silently pairs a new host.
     pub fn connect(config: IphoneConfig) -> Result<Self, ProtocolError> {
+        Self::connect_with_progress(config, |_| {})
+    }
+
+    /// Like [`Self::connect`], reporting each stage synchronously before it starts.
+    pub fn connect_with_progress(
+        config: IphoneConfig,
+        progress: impl FnMut(IphoneConnectionStage),
+    ) -> Result<Self, ProtocolError> {
+        Self::connect_cancellable(config, &CancellationToken::default(), progress)
+    }
+
+    /// Stop an in-flight connection without waiting for the transport timeout.
+    pub fn connect_cancellable(
+        config: IphoneConfig,
+        cancellation: &CancellationToken,
+        mut progress: impl FnMut(IphoneConnectionStage),
+    ) -> Result<Self, ProtocolError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|_| service_error())?;
         let device = runtime.block_on(async {
-            tokio::time::timeout(IO_TIMEOUT, async {
+            bounded(cancellation, i64::MAX, async {
+                progress(IphoneConnectionStage::ConnectingTcp);
                 let stream = tokio::net::TcpStream::connect(config.endpoint)
                     .await
                     .map_err(|_| service_error())?;
                 let mut pairing =
                     RemotePairingClient::new(RpPairingSocket::new(stream), "praefectus");
                 let mut record = config.pairing;
+                progress(IphoneConnectionStage::Handshake);
                 pairing.handshake(true).await.map_err(|_| service_error())?;
+                progress(IphoneConnectionStage::VerifyingPairing);
                 pairing
                     .validate_pairing(&mut record)
                     .await
                     .map_err(|_| service_error())?;
+                progress(IphoneConnectionStage::OpeningTunnel);
                 let port = pairing
                     .create_tcp_listener()
                     .await
@@ -268,6 +301,7 @@ impl IphoneExecutor {
                     info.server_address.parse().map_err(|_| service_error())?,
                 )
                 .to_async_handle();
+                progress(IphoneConnectionStage::ServiceDiscovery);
                 let stream = adapter
                     .connect(info.server_rsd_port)
                     .await
@@ -278,6 +312,7 @@ impl IphoneExecutor {
                 if rsd.services.len() > 512 {
                     return Err(service_error());
                 }
+                progress(IphoneConnectionStage::OpeningCapture);
                 let capture = rsd
                     .connect(&mut adapter)
                     .await
@@ -293,7 +328,6 @@ impl IphoneExecutor {
                 })
             })
             .await
-            .map_err(|_| service_error())?
         })?;
         let mut services: Vec<_> = device.rsd.services.keys().cloned().collect();
         services.sort();
@@ -1129,6 +1163,22 @@ mod tests {
         ] {
             assert!(validate_action(&action).is_err());
         }
+    }
+
+    #[test]
+    fn stop_interrupts_a_pending_pairing_handshake() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let config = IphoneConfig {
+            endpoint: listener.local_addr().unwrap(),
+            pairing: RpPairingFile::generate("cancel-test"),
+        };
+        let token = CancellationToken::default();
+        let result = IphoneExecutor::connect_cancellable(config, &token, |stage| {
+            if stage == IphoneConnectionStage::Handshake {
+                token.cancel();
+            }
+        });
+        assert!(matches!(result, Err(ProtocolError::ObservationCancelled)));
     }
 
     #[test]
