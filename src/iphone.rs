@@ -842,12 +842,12 @@ impl Executor for IphoneExecutor {
             }
             // Stream negotiation itself is an externally visible device effect.
             check_protocol_boundary(cancellation, deadline)?;
-            started = true;
             if device
                 .media
                 .as_ref()
                 .is_none_or(|media| media.video.is_finished())
             {
+                started = true;
                 device.media = None;
                 // Home is a consumer button, not a touch. If display streaming is
                 // refused, we can still send the first (and only) press via Indigo.
@@ -858,7 +858,7 @@ impl Executor for IphoneExecutor {
                 }
             }
             check_protocol_boundary(cancellation, deadline)?;
-            perform(device, action, target, cancellation, deadline).await
+            perform(device, action, target, cancellation, deadline, &mut started).await
         });
         match result {
             Ok(()) => Ok(DispatchReceipt {
@@ -1073,6 +1073,7 @@ async fn perform(
     target: &TargetRef,
     cancellation: &CancellationToken,
     deadline: i64,
+    started: &mut bool,
 ) -> Result<(), ProtocolError> {
     // Open the required services before the final frame check. Home only needs Indigo.
     let touch: Option<UniversalHidServiceClient<Wire>> = if is_home(action) {
@@ -1086,17 +1087,26 @@ async fn perform(
                 .map_err(|_| service_error())?,
         )
     };
-    let keys: IndigoHidClient<Wire> = device
-        .rsd
-        .connect(&mut device.adapter)
-        .await
-        .map_err(|_| service_error())?;
+    let keys: Option<IndigoHidClient<Wire>> = if is_home(action) || direct_text(action) {
+        Some(
+            device
+                .rsd
+                .connect(&mut device.adapter)
+                .await
+                .map_err(|_| service_error())?,
+        )
+    } else {
+        None
+    };
     let record = device.last.clone().ok_or_else(stale)?;
     let (_, live) = capture(device).await?;
     let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
     let Some(mut touch) = touch else {
         check_protocol_boundary(cancellation, deadline)?;
-        let input = device.input.insert(IndigoInput::new(keys));
+        let input = device
+            .input
+            .insert(IndigoInput::new(keys.ok_or_else(service_error)?));
+        *started = true;
         input.press(IndigoKey::Home).await?;
         tokio::time::sleep(Duration::from_millis(80)).await;
         input.release().await?;
@@ -1111,6 +1121,7 @@ async fn perform(
     let display = &device.last.as_ref().ok_or_else(stale)?.displays[0];
     let (x, y) = hid_point(&point, display);
     check_protocol_boundary(cancellation, deadline)?;
+    *started = true;
     match action {
         Action::Click { .. } => touch.tap(x, y).await.map_err(|_| service_error()),
         Action::Drag { .. } | Action::Scroll { .. } => {
@@ -1138,7 +1149,9 @@ async fn perform(
             keyboard(device, &[code]).await
         }
         Action::TypeText { text, .. } if direct_text(action) => {
-            let input = device.input.insert(IndigoInput::new(keys));
+            let input = device
+                .input
+                .insert(IndigoInput::new(keys.ok_or_else(service_error)?));
             for c in text.bytes() {
                 check_protocol_boundary(cancellation, deadline)?;
                 let usage = match c {
