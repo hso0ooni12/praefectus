@@ -53,7 +53,7 @@ pub struct IphoneConfig {
 }
 
 impl IphoneConfig {
-    /// Allow Home, taps and text entry across pixel changes on the same display.
+    /// Allow Home, taps, Command-L and text entry (including Return) across pixel changes on the same display.
     /// A moved control or a change of focus can redirect input. Off by default.
     #[must_use]
     pub fn allow_dynamic_input(mut self) -> Self {
@@ -190,7 +190,7 @@ impl IphoneSession {
         if !self.native_input {
             return Vec::new();
         }
-        ["click", "drag", "scroll", "press", "type_text"]
+        ["click", "drag", "scroll", "press", "type_text", "hotkey"]
             .into_iter()
             .chain(self.has_pasteboard().then_some("paste"))
             .map(str::to_string)
@@ -660,12 +660,18 @@ fn is_home(action: &Action) -> bool {
     matches!(action, Action::Press { key, .. } if key == "home")
 }
 
+fn address_shortcut(action: &Action) -> bool {
+    matches!(action, Action::Hotkey { keys } if keys == &["command", "l"])
+}
+
 fn dynamic_input(action: &Action, enabled: bool) -> bool {
     enabled
         && (matches!(
             action,
             Action::Click { .. } | Action::TypeText { .. } | Action::Paste { .. }
-        ) || is_home(action))
+        ) || is_home(action)
+            || address_shortcut(action)
+            || matches!(action, Action::Press { key, .. } if key == "return"))
 }
 
 fn validate_action_frame(
@@ -910,6 +916,7 @@ fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), Protocol
             ..
         } => true,
         Action::Scroll { amount: 1, .. } => true,
+        Action::Hotkey { .. } => address_shortcut(action),
         Action::Press {
             key,
             count: 1,
@@ -1080,8 +1087,11 @@ async fn perform(
     deadline: i64,
     started: &mut bool,
 ) -> Result<(), ProtocolError> {
-    // Open the required services before the final frame check. Home only needs Indigo.
-    let touch: Option<UniversalHidServiceClient<Wire>> = if is_home(action) {
+    // Open the required services before the final frame check.
+    let indigo_only = is_home(action)
+        || address_shortcut(action)
+        || matches!(action, Action::Press { key, .. } if key == "return");
+    let touch: Option<UniversalHidServiceClient<Wire>> = if indigo_only {
         None
     } else {
         Some(
@@ -1092,7 +1102,7 @@ async fn perform(
                 .map_err(|_| service_error())?,
         )
     };
-    let keys: Option<IndigoHidClient<Wire>> = if is_home(action) || direct_text(action) {
+    let keys: Option<IndigoHidClient<Wire>> = if indigo_only || direct_text(action) {
         Some(
             device
                 .rsd
@@ -1112,7 +1122,15 @@ async fn perform(
             .input
             .insert(IndigoInput::new(keys.ok_or_else(service_error)?));
         *started = true;
-        input.press(IndigoKey::Home).await?;
+        if address_shortcut(action) {
+            input.press(IndigoKey::Keyboard(0xe3)).await?;
+            check_protocol_boundary(cancellation, deadline)?;
+            input.press(IndigoKey::Keyboard(0x0f)).await?;
+        } else if is_home(action) {
+            input.press(IndigoKey::Home).await?;
+        } else {
+            input.press(IndigoKey::Keyboard(0x28)).await?;
+        }
         tokio::time::sleep(Duration::from_millis(80)).await;
         input.release().await?;
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1147,7 +1165,6 @@ async fn perform(
         }
         Action::Press { key, .. } => {
             let code = match key.as_str() {
-                "return" => 0x28,
                 "backspace" => 0x2a,
                 _ => 0x29,
             };
@@ -1435,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn home_taps_and_text_accept_pixel_changes_only_on_the_same_display() {
+    fn dynamic_input_accepts_pixel_changes_only_on_the_same_display() {
         let screen = screen();
         let record = screen.coordinates();
         let target = screen.target(75, 450).unwrap();
@@ -1453,8 +1470,27 @@ mod tests {
         assert!(validate_action_frame(record, &changed, &target, &scroll, true).is_err());
         let mut moved = changed.clone();
         moved.display_geometry_hash = "d".repeat(64);
+        let shortcut = Action::Hotkey {
+            keys: vec!["command".into(), "l".into()],
+        };
+        assert!(validate_action(&shortcut, false).is_ok());
+        assert!(
+            validate_action(
+                &Action::Hotkey {
+                    keys: vec!["command".into(), "q".into()]
+                },
+                false
+            )
+            .is_err()
+        );
         for action in [
             tap,
+            shortcut,
+            Action::Press {
+                key: "return".into(),
+                count: 1,
+                delay_ms: None,
+            },
             Action::Press {
                 key: "home".into(),
                 count: 1,
