@@ -804,7 +804,7 @@ fn delivery_routes_agree_for_new_actions() {
 }
 
 #[test]
-fn custom_host_click_is_unverified_where_native_click_is_refused() {
+fn custom_host_click_is_unverified() {
     let case = Case {
         name: "host-click",
         action: Action::Click {
@@ -827,11 +827,19 @@ fn custom_host_click_is_unverified_where_native_click_is_refused() {
         terminal(&report),
         Terminal::Succeeded { receipt } if receipt.effect == Effect::ExecutedUnverified
     ));
+}
 
+#[test]
+#[ignore = "posts a real click to the user's desktop"]
+fn native_click_is_never_unverified_success() {
     let native = NativeExecutor::default();
     let error = native
         .dispatch(
-            &case.action,
+            &Action::Click {
+                button: MouseButton::Left,
+                count: 1,
+                allow_coordinate_fallback: false,
+            },
             &ResolvedTarget::Point(NativePoint { x: 1, y: 1 }),
             &VerificationPolicy::None,
             &CancellationToken::default(),

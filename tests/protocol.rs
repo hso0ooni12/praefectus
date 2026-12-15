@@ -1183,7 +1183,7 @@ fn native_executor_observe_coordinates() {
 }
 
 #[test]
-fn native_executor_routes_coordinate_effects() {
+fn coordinate_capture_requires_a_capture_backend() {
     let executor = NativeExecutor::default();
     let capabilities = executor.capabilities().expect("capabilities");
     if cfg!(target_os = "linux")
@@ -1202,6 +1202,13 @@ fn native_executor_routes_coordinate_effects() {
         !coordinate_capture || cfg!(all(target_os = "macos", feature = "screencapturekit")),
         "coordinate capture requires a capture backend"
     );
+}
+
+#[test]
+#[ignore = "moves the user's desktop cursor"]
+fn native_executor_routes_coordinate_effects() {
+    let executor = NativeExecutor::default();
+    let capabilities = executor.capabilities().expect("capabilities");
     let move_available = capabilities
         .supported_actions
         .iter()
@@ -2015,6 +2022,7 @@ fn the_null_outcome_ledger_always_grants_dispatch() {
 }
 
 #[test]
+#[ignore = "reads the user's desktop clipboard"]
 fn native_executor_clipboard_read() {
     let executor = NativeExecutor::default();
     let result = executor.clipboard_read(
