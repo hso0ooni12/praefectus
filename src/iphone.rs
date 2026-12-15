@@ -179,6 +179,25 @@ pub struct IphoneSession {
     pub native_input: bool,
 }
 
+impl IphoneSession {
+    fn has_pasteboard(&self) -> bool {
+        self.services
+            .iter()
+            .any(|s| s == "com.apple.coredevice.pasteboardservice")
+    }
+
+    fn input_actions(&self) -> Vec<String> {
+        if !self.native_input {
+            return Vec::new();
+        }
+        ["click", "drag", "scroll", "press", "type_text"]
+            .into_iter()
+            .chain(self.has_pasteboard().then_some("paste"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 /// Screenshot bytes are deliberately not serializable or printable. The host
 /// may consume them out of band; they never enter Engine receipts or ledgers.
 pub struct IphoneScreen {
@@ -222,6 +241,7 @@ struct Device {
     allow_dynamic_input: bool,
     last: Option<CoordinateObservation>,
     media: Option<Media>,
+    input: Option<IndigoInput>,
     broken: bool,
     _pairing: RemotePairingClient<RpPairingSocket<tokio::net::TcpStream>>,
 }
@@ -340,6 +360,7 @@ impl IphoneExecutor {
                     allow_dynamic_input: config.allow_dynamic_input,
                     last: None,
                     media: None,
+                    input: None,
                     broken: false,
                     _pairing: pairing,
                 })
@@ -392,10 +413,14 @@ impl IphoneExecutor {
         if device.broken {
             return Err(service_error());
         }
-        let result =
-            self.0
-                .runtime
-                .block_on(bounded(cancellation, deadline, operation(&mut device)));
+        let result = self.0.runtime.block_on(async {
+            let result = bounded(cancellation, deadline, operation(&mut device)).await;
+            // The operation may have been dropped mid-chord. Keep the adapter alive for key-up.
+            if let Some(input) = device.input.take() {
+                input.finish().await;
+            }
+            result
+        });
         if matches!(
             result,
             Err(ProtocolError::Executor(_)
@@ -617,22 +642,11 @@ fn validate_action_frame(
 
 impl Executor for IphoneExecutor {
     fn capabilities(&self) -> Result<Capabilities, ProtocolError> {
-        let mut actions = Vec::new();
-        if self.session().native_input && global_input_allowed() {
-            actions.extend(
-                ["click", "drag", "scroll", "press"]
-                    .into_iter()
-                    .map(str::to_string),
-            );
-            if self
-                .session()
-                .services
-                .iter()
-                .any(|s| s == "com.apple.coredevice.pasteboardservice")
-            {
-                actions.extend(["paste", "type_text"].into_iter().map(str::to_string));
-            }
-        }
+        let mut actions = if global_input_allowed() {
+            self.session().input_actions()
+        } else {
+            Vec::new()
+        };
         if self
             .session()
             .services
@@ -755,7 +769,7 @@ impl Executor for IphoneExecutor {
         }
         let mut started = false;
         let result = self.run(cancellation, deadline, async |device| {
-            validate_action(action)?;
+            validate_action(action, self.session().has_pasteboard())?;
             if let (Action::Application { name, .. }, ResolvedTarget::None) = (action, target) {
                 let mut app: AppServiceClient<Wire> = device
                     .rsd
@@ -825,7 +839,12 @@ impl Executor for IphoneExecutor {
     }
 }
 
-fn validate_action(action: &Action) -> Result<(), ProtocolError> {
+fn direct_text(action: &Action) -> bool {
+    matches!(action, Action::TypeText { text, press_return: false, .. }
+        if text.len() <= 128 && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b' '))
+}
+
+fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), ProtocolError> {
     let valid = match action {
         Action::Click {
             button: MouseButton::Left,
@@ -842,13 +861,13 @@ fn validate_action(action: &Action) -> Result<(), ProtocolError> {
             count: 1,
             delay_ms: None,
         } => ["home", "return", "backspace", "escape"].contains(&key.as_str()),
-        Action::Paste { text } => text.len() <= 64 * 1024,
+        Action::Paste { text } => has_pasteboard && text.len() <= 64 * 1024,
         Action::TypeText {
             text,
             clear: false,
             delay_ms: None,
             ..
-        } => text.len() <= 64 * 1024,
+        } => direct_text(action) || (has_pasteboard && text.len() <= 64 * 1024),
         Action::Application {
             operation: ApplicationOperation::Launch,
             name,
@@ -953,6 +972,52 @@ impl Drop for Media {
     }
 }
 
+#[derive(Clone, Copy)]
+enum IndigoKey {
+    Home,
+    Keyboard(u64),
+}
+
+struct IndigoInput {
+    client: IndigoHidClient<Wire>,
+    held: Vec<IndigoKey>,
+}
+
+impl IndigoInput {
+    fn new(client: IndigoHidClient<Wire>) -> Self {
+        Self {
+            client,
+            held: Vec::new(),
+        }
+    }
+
+    async fn finish(mut self) {
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.release()).await;
+    }
+
+    async fn send(&mut self, key: IndigoKey, state: ButtonState) -> Result<(), ProtocolError> {
+        match key {
+            IndigoKey::Home => self.client.send_button(0x0c, 0x40, state).await,
+            IndigoKey::Keyboard(usage) => self.client.send_keyboard(usage, state).await,
+        }
+        .map_err(|_| service_error())
+    }
+
+    async fn press(&mut self, key: IndigoKey) -> Result<(), ProtocolError> {
+        // A cancelled write may already have reached the device.
+        self.held.push(key);
+        self.send(key, ButtonState::Down).await
+    }
+
+    async fn release(&mut self) -> Result<(), ProtocolError> {
+        while let Some(&key) = self.held.last() {
+            self.send(key, ButtonState::Up).await?;
+            self.held.pop();
+        }
+        Ok(())
+    }
+}
+
 async fn perform(
     device: &mut Device,
     action: &Action,
@@ -965,7 +1030,7 @@ async fn perform(
         .connect(&mut device.adapter)
         .await
         .map_err(|_| service_error())?;
-    let mut keys: IndigoHidClient<Wire> = device
+    let keys: IndigoHidClient<Wire> = device
         .rsd
         .connect(&mut device.adapter)
         .await
@@ -1008,22 +1073,13 @@ async fn perform(
                 .map_err(|_| service_error())
         }
         Action::Press { key, .. } if key == "home" => {
-            keys.send_button(0x0c, 0x40, ButtonState::Down)
-                .await
-                .map_err(|_| service_error())?;
-            // Release even when the caller cancels while the button is down.
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(250),
-                    touch.list_connected_services(),
-                )
-                .await;
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                keys.send_button(0x0c, 0x40, ButtonState::Up).await
-            })
-            .await
-            .map_err(|_| service_error())?
-            .map_err(|_| service_error())
+            let input = device.input.insert(IndigoInput::new(keys));
+            input.press(IndigoKey::Home).await?;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(250), touch.list_connected_services())
+                    .await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            input.release().await
         }
         Action::Press { key, .. } => {
             let code = match key.as_str() {
@@ -1033,11 +1089,8 @@ async fn perform(
             };
             keyboard(device, &[code]).await
         }
-        Action::TypeText {
-            text,
-            press_return: false,
-            ..
-        } if text.len() <= 128 && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b' ') => {
+        Action::TypeText { text, .. } if direct_text(action) => {
+            let input = device.input.insert(IndigoInput::new(keys));
             for c in text.bytes() {
                 check_protocol_boundary(cancellation, deadline)?;
                 let usage = match c {
@@ -1047,20 +1100,11 @@ async fn perform(
                     _ => c.to_ascii_lowercase() - b'a' + 4,
                 };
                 if c.is_ascii_uppercase() {
-                    keys.send_keyboard(0xe1, ButtonState::Down)
-                        .await
-                        .map_err(|_| service_error())?;
+                    input.press(IndigoKey::Keyboard(0xe1)).await?;
+                    check_protocol_boundary(cancellation, deadline)?;
                 }
-                for state in [ButtonState::Down, ButtonState::Up] {
-                    keys.send_keyboard(usage.into(), state)
-                        .await
-                        .map_err(|_| service_error())?;
-                }
-                if c.is_ascii_uppercase() {
-                    keys.send_keyboard(0xe1, ButtonState::Up)
-                        .await
-                        .map_err(|_| service_error())?;
-                }
+                input.press(IndigoKey::Keyboard(usage.into())).await?;
+                input.release().await?;
                 tokio::time::sleep(Duration::from_millis(12)).await;
             }
             touch
@@ -1141,6 +1185,93 @@ async fn keyboard(device: &mut Device, usages: &[u16]) -> Result<(), ProtocolErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_indigo_input_releases_home_and_shift_chords_before_disconnect() {
+        use IndigoKey::{Home, Keyboard};
+        use tokio::io::AsyncReadExt;
+
+        async fn wire() -> (IndigoInput, tokio::io::DuplexStream) {
+            let (tx, rx) = tokio::io::duplex(8192);
+            let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+                .await
+                .unwrap();
+            (IndigoInput::new(IndigoHidClient::new(xpc)), rx)
+        }
+
+        Runtime::new().unwrap().block_on(async {
+            for chord in [
+                &[Home][..],
+                &[Keyboard(0xe1)],
+                &[Keyboard(0xe1), Keyboard(4)],
+            ] {
+                let (mut input, mut peer) = wire().await;
+                let token = CancellationToken::default();
+                let result: Result<(), _> = bounded(&token, i64::MAX, async {
+                    for &key in chord {
+                        input.press(key).await?;
+                    }
+                    token.cancel();
+                    std::future::pending().await
+                })
+                .await;
+                assert!(matches!(result, Err(ProtocolError::ObservationCancelled)));
+                input.finish().await;
+                let mut actual = Vec::new();
+                peer.read_to_end(&mut actual).await.unwrap();
+
+                let (mut expected, mut peer) = wire().await;
+                for &key in chord {
+                    expected.send(key, ButtonState::Down).await.unwrap();
+                }
+                for &key in chord.iter().rev() {
+                    expected.send(key, ButtonState::Up).await.unwrap();
+                }
+                drop(expected);
+                let mut events = Vec::new();
+                peer.read_to_end(&mut events).await.unwrap();
+                assert!(actual == events);
+            }
+        });
+    }
+
+    #[test]
+    fn hid_without_pasteboard_supports_only_direct_text() {
+        let mut session = IphoneSession {
+            device_id: String::new(),
+            services: Vec::new(),
+            native_capture: true,
+            native_input: true,
+        };
+        let actions = session.input_actions();
+        assert!(actions.iter().any(|a| a == "type_text"));
+        assert!(!actions.iter().any(|a| a == "paste"));
+        let typing = |text, press_return| Action::TypeText {
+            text,
+            clear: false,
+            press_return,
+            delay_ms: None,
+        };
+        assert!(
+            validate_action(&typing("Ab1 ".repeat(32), false), session.has_pasteboard()).is_ok()
+        );
+        let fallback = [
+            typing("a".repeat(129), false),
+            typing("!".into(), false),
+            typing("a".into(), true),
+            Action::Paste { text: "a".into() },
+        ];
+        for action in &fallback {
+            assert!(validate_action(action, session.has_pasteboard()).is_err());
+        }
+        session
+            .services
+            .push("com.apple.coredevice.pasteboardservice".into());
+        assert!(session.input_actions().iter().any(|a| a == "paste"));
+        for action in &fallback {
+            assert!(validate_action(action, session.has_pasteboard()).is_ok());
+        }
+    }
 
     #[test]
     fn pending_observation_preserves_deadline_and_cancellation_outcomes() {
@@ -1323,7 +1454,7 @@ mod tests {
                 name: "com.example.app".into(),
             },
         ] {
-            assert!(validate_action(&action).is_err());
+            assert!(validate_action(&action, true).is_err());
         }
     }
 
