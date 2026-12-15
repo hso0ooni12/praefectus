@@ -2,6 +2,7 @@
 use std::ffi::{CStr, CString, c_char};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,6 +25,7 @@ struct Host {
 }
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
 static CANCELLATION: OnceLock<Mutex<CancellationToken>> = OnceLock::new();
+static STAGE: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -33,10 +35,15 @@ enum Command {
         pairing_plist: String,
         public_key: String,
         directory: PathBuf,
+        #[serde(default)]
+        allow_dynamic_input: bool,
     },
     Disconnect,
-    Observe,
+    Observe {
+        display: Option<(String, i64)>,
+    },
     Discover,
+    LaunchCatalog,
     Prepare {
         action: Action,
         target: TargetRef,
@@ -102,12 +109,18 @@ fn prepare(
 
 fn call(command: Command) -> Result<Value, ()> {
     let mut host = HOST.lock().map_err(|_| ())?;
+    let token = CANCELLATION
+        .get_or_init(Mutex::default)
+        .lock()
+        .map_err(|_| ())?
+        .clone();
     match command {
         Command::Connect {
             port,
             pairing_plist,
             public_key,
             directory,
+            allow_dynamic_input,
         } => {
             // A reconnect discards all old observations and the previous session.
             *host = None;
@@ -126,9 +139,14 @@ fn call(command: Command) -> Result<Value, ()> {
                 key,
             )])
             .map_err(|_| ())?;
-            let executor = IphoneExecutor::connect(
-                IphoneConfig::on_phone(port, pairing_plist.as_bytes()).map_err(|_| ())?,
-            )
+            let mut config =
+                IphoneConfig::on_phone(port, pairing_plist.as_bytes()).map_err(|_| ())?;
+            if allow_dynamic_input {
+                config = config.allow_dynamic_input();
+            }
+            let executor = IphoneExecutor::connect_cancellable(config, &token, |stage| {
+                STAGE.store(stage as u8, Ordering::Relaxed);
+            })
             .map_err(|_| ())?;
             let session = serde_json::to_value(executor.session()).map_err(|_| ())?;
             let engine = Engine::new(
@@ -142,27 +160,24 @@ fn call(command: Command) -> Result<Value, ()> {
                 screenshot: directory.join("screen.png"),
                 session_id: Uuid::new_v4().to_string(),
             });
+            STAGE.store(7, Ordering::Relaxed);
             Ok(session)
         }
         Command::Disconnect => {
             *host = None;
+            STAGE.store(0, Ordering::Relaxed);
             Ok(json!({}))
         }
         command => {
             let host = host.as_ref().ok_or(())?;
-            let token = CANCELLATION
-                .get_or_init(Mutex::default)
-                .lock()
-                .map_err(|_| ())?
-                .clone();
             if token.is_cancelled() && !matches!(command, Command::Execute { .. }) {
                 return Err(());
             }
             match command {
-                Command::Observe => {
+                Command::Observe { display } => {
                     let screen = host
                         .executor
-                        .observe_screen(&token, now() + 15_000)
+                        .observe_display(display, &token, now() + 15_000)
                         .map_err(|_| ())?;
                     let mut options = std::fs::OpenOptions::new();
                     options.write(true).create(true).truncate(true);
@@ -179,6 +194,9 @@ fn call(command: Command) -> Result<Value, ()> {
                 Command::Discover => Ok(json!({ "session": host.executor.session(),
                     "capabilities": host.executor.capabilities().map_err(|_| ())?,
                     "applications": host.executor.applications(&token, now() + 15_000).map_err(|_| ())? })),
+                Command::LaunchCatalog => Ok(json!({
+                    "applications": host.executor.launch_catalog(&token, now() + 5_000).map_err(|_| ())?
+                })),
                 Command::Prepare {
                     action,
                     target,
@@ -211,7 +229,13 @@ pub unsafe extern "C" fn praefectus_iphone_call(input: *const c_char) -> *mut c_
             return Err(());
         }
         let command = serde_json::from_slice(bytes).map_err(|_| ())?;
-        call(command)
+        // Both tunnel setup and screen capture overflow the iOS dispatch worker's stack.
+        std::thread::Builder::new()
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || call(command))
+            .map_err(|_| ())?
+            .join()
+            .map_err(|_| ())?
     });
     let envelope = match result {
         Ok(Ok(data)) => json!({"ok":true,"data":data}),
@@ -234,9 +258,16 @@ pub extern "C" fn praefectus_iphone_cancel() {
 /// Start a new host operation only after the previous operation has returned.
 #[unsafe(no_mangle)]
 pub extern "C" fn praefectus_iphone_begin() {
+    STAGE.store(0, Ordering::Relaxed);
     if let Ok(mut token) = CANCELLATION.get_or_init(Mutex::default).lock() {
         *token = CancellationToken::default();
     }
+}
+
+/// Progress only; polling must not wait on the host lock held during connect.
+#[unsafe(no_mangle)]
+pub extern "C" fn praefectus_iphone_stage() -> u8 {
+    STAGE.load(Ordering::Relaxed)
 }
 
 /// # Safety
@@ -253,6 +284,26 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use praefectus::AuthorityVerifier;
+
+    #[test]
+    fn existing_hosts_keep_strict_input_and_default_display() {
+        let connect = json!({"command":"connect", "port":49152, "pairing_plist":"", "public_key":"", "directory":"/"});
+        assert!(matches!(
+            serde_json::from_value(connect),
+            Ok(Command::Connect {
+                allow_dynamic_input: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            serde_json::from_str(r#"{"command":"observe"}"#),
+            Ok(Command::Observe { display: None })
+        ));
+        assert!(matches!(
+            serde_json::from_str(r#"{"command":"launch_catalog"}"#),
+            Ok(Command::LaunchCatalog)
+        ));
+    }
 
     #[test]
     fn phone_host_signs_exact_proposal_without_giving_rust_a_private_key() {

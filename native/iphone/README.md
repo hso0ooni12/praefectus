@@ -4,6 +4,12 @@ This experimental Swift app embeds the Praefectus Rust engine and uses CoreDevic
 
 Start with the simulator to check the UI. If you only need a screenshot over USB, skip the app and use [USB observation](#check-one-screenshot-over-usb).
 
+## Embed the host in another iPhone app
+
+Build `praefectus-iphone-host` as a static library and import [Bridge.h](Bridge.h). The host owns pairing, signing and the private working directory. Call `praefectus_iphone_begin` before connecting, poll `praefectus_iphone_stage` for connection progress and call `praefectus_iphone_cancel` to interrupt the session. Drain outstanding calls before beginning another session.
+
+`discover` returns service information and bundle IDs. `launch_catalog` returns an `applications` map of visible bundle IDs to display names, which may be empty if discovery times out. Pass `display: [uniqueId, displayId]` to `observe` to select a display. Omit it for the default display. Only a trusted host can opt into `allow_dynamic_input: true` at connection time. It permits Home, taps and text input across pixel changes on the same display. A moved control or changed focus can redirect input. The reference app leaves this off.
+
 ## Check the host without a phone
 
 Use a repository checkout on an Apple Silicon Mac with full Xcode, an installed iPhone simulator running iOS 18 or later, and rustup. Run all commands from the repository root. The [build script](build.sh) adds the Rust target, builds the Rust library, and builds an unsigned Debug app. It does not install or upload the app.

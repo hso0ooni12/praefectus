@@ -53,7 +53,7 @@ pub struct IphoneConfig {
 }
 
 impl IphoneConfig {
-    /// Allow taps and text entry across pixel changes on the same display.
+    /// Allow Home, taps and text entry across pixel changes on the same display.
     /// A moved control or a change of focus can redirect input. Off by default.
     #[must_use]
     pub fn allow_dynamic_input(mut self) -> Self {
@@ -483,6 +483,45 @@ impl IphoneExecutor {
             Ok(apps.into_iter().map(|app| app.bundle_identifier).collect())
         })
     }
+
+    /// Map visible launch candidates from bundle identifiers to display names.
+    /// An unavailable, oversized or slow catalog yields an empty map.
+    pub fn launch_catalog(
+        &self,
+        cancellation: &CancellationToken,
+        deadline: i64,
+    ) -> Result<std::collections::BTreeMap<String, String>, ProtocolError> {
+        self.run(cancellation, deadline, async |device| {
+            // An unavailable catalog must not tear down the capture and input session.
+            let listing = async {
+                let mut client: AppServiceClient<Wire> =
+                    device.rsd.connect(&mut device.adapter).await?;
+                client.list_apps(false, true, false, false, true).await
+            };
+            let Ok(Ok(apps)) = tokio::time::timeout(Duration::from_secs(2), listing).await else {
+                return Ok(Default::default());
+            };
+            Ok(visible_apps(apps))
+        })
+    }
+}
+
+fn visible_apps(
+    apps: Vec<idevice::core_device::AppListEntry>,
+) -> std::collections::BTreeMap<String, String> {
+    if apps.len() > 4096 {
+        return Default::default();
+    }
+    apps.into_iter()
+        .filter(|app| {
+            !app.is_hidden
+                && !app.is_internal
+                && !app.is_app_clip
+                && !app.name.trim().is_empty()
+                && !app.bundle_identifier.is_empty()
+        })
+        .map(|app| (app.bundle_identifier, app.name))
+        .collect()
 }
 
 async fn bounded<T>(
@@ -619,10 +658,10 @@ fn validate_fence(
 
 fn dynamic_input(action: &Action, enabled: bool) -> bool {
     enabled
-        && matches!(
+        && (matches!(
             action,
             Action::Click { .. } | Action::TypeText { .. } | Action::Paste { .. }
-        )
+        ) || matches!(action, Action::Press { key, .. } if key == "home"))
 }
 
 fn validate_action_frame(
@@ -1025,27 +1064,36 @@ async fn perform(
     cancellation: &CancellationToken,
     deadline: i64,
 ) -> Result<(), ProtocolError> {
-    let mut touch: UniversalHidServiceClient<Wire> = device
-        .rsd
-        .connect(&mut device.adapter)
-        .await
-        .map_err(|_| service_error())?;
+    // Open the required services before the final frame check. Home only needs Indigo.
+    let home = matches!(action, Action::Press { key, .. } if key == "home");
+    let touch: Option<UniversalHidServiceClient<Wire>> = if home {
+        None
+    } else {
+        Some(
+            device
+                .rsd
+                .connect(&mut device.adapter)
+                .await
+                .map_err(|_| service_error())?,
+        )
+    };
     let keys: IndigoHidClient<Wire> = device
         .rsd
         .connect(&mut device.adapter)
         .await
         .map_err(|_| service_error())?;
-    if matches!(action, Action::Press { key, .. } if key == "home") {
-        // Indigo's handshake is one-way. A round trip on the same tunnel fences delivery.
-        touch
-            .list_connected_services()
-            .await
-            .map_err(|_| service_error())?;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
     let record = device.last.clone().ok_or_else(stale)?;
     let (_, live) = capture(device).await?;
     let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
+    let Some(mut touch) = touch else {
+        check_protocol_boundary(cancellation, deadline)?;
+        let input = device.input.insert(IndigoInput::new(keys));
+        input.press(IndigoKey::Home).await?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        input.release().await?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        return Ok(());
+    };
     let destination = if let Action::Drag { to, .. } = action {
         Some(validate_fence(&record, &live, to)?)
     } else {
@@ -1071,15 +1119,6 @@ async fn perform(
                 .drag(x, y, end_x, end_y, 20, 10)
                 .await
                 .map_err(|_| service_error())
-        }
-        Action::Press { key, .. } if key == "home" => {
-            let input = device.input.insert(IndigoInput::new(keys));
-            input.press(IndigoKey::Home).await?;
-            let _ =
-                tokio::time::timeout(Duration::from_millis(250), touch.list_connected_services())
-                    .await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            input.release().await
         }
         Action::Press { key, .. } => {
             let code = match key.as_str() {
@@ -1185,6 +1224,31 @@ async fn keyboard(device: &mut Device, usages: &[u16]) -> Result<(), ProtocolErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_catalog_excludes_hidden_internal_and_clip_entries() {
+        let entry = |id: &str| idevice::core_device::AppListEntry {
+            name: "Example".into(),
+            bundle_identifier: id.into(),
+            path: String::new(),
+            is_removable: true,
+            is_first_party: false,
+            is_developer_app: false,
+            bundle_version: None,
+            version: None,
+            is_hidden: false,
+            is_internal: false,
+            is_app_clip: false,
+        };
+        let mut hidden = entry("hidden");
+        hidden.is_hidden = true;
+        let mut internal = entry("internal");
+        internal.is_internal = true;
+        let mut clip = entry("clip");
+        clip.is_app_clip = true;
+        let catalog = visible_apps(vec![entry("visible"), hidden, internal, clip]);
+        assert_eq!(catalog, [("visible".into(), "Example".into())].into());
+    }
 
     #[test]
     fn cancelled_indigo_input_releases_home_and_shift_chords_before_disconnect() {
@@ -1340,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    fn taps_and_text_accept_pixel_changes_only_on_the_same_display() {
+    fn home_taps_and_text_accept_pixel_changes_only_on_the_same_display() {
         let screen = screen();
         let record = screen.coordinates();
         let target = screen.target(75, 450).unwrap();
@@ -1360,6 +1424,11 @@ mod tests {
         moved.display_geometry_hash = "d".repeat(64);
         for action in [
             tap,
+            Action::Press {
+                key: "home".into(),
+                count: 1,
+                delay_ms: None,
+            },
             Action::Paste { text: "a".into() },
             Action::TypeText {
                 text: "a".into(),
