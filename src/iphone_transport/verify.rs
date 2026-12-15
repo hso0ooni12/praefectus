@@ -60,7 +60,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         self.authenticated = false;
         self.encryption_key.clear();
         let peer = record.peer_identity.as_ref().ok_or_else(rejected)?;
-        let private = EphemeralSecret::random_from_rng(rand_core::OsRng);
+        let private = EphemeralSecret::random();
         let public = PublicKey::from(&private);
         self.send_pairing_data(plist!({
             "data": R::serialize_bytes(&tlv::serialize_tlv8(&[
@@ -239,7 +239,7 @@ mod tests {
                     let mut peer = RpPairingSocket::new_device(device);
                     let start = payload(peer.recv_plain().await.unwrap());
                     let host_public: [u8; 32] = component(&start, T::PublicKey).try_into().unwrap();
-                    let secret = EphemeralSecret::random_from_rng(rand_core::OsRng);
+                    let secret = EphemeralSecret::random();
                     let public = PublicKey::from(&secret);
                     let shared = secret.diffie_hellman(&PublicKey::from(host_public));
                     let mut key = [0; 32];

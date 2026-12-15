@@ -1,6 +1,6 @@
 # Third-party license inventory
 
-Generated from `cargo metadata --locked --all-features --format-version 1` on 2026-11-18. This inventory includes every non-workspace package in the locked resolved graph, including target-specific and development packages. Each package retains its original notices and license text.
+Generated from `cargo metadata --locked --all-features --format-version 1` on 2026-12-15. This inventory includes every non-workspace package in the locked resolved graph, including target-specific and development packages. Each package retains its original notices and license text.
 
 - `accessibility-sys` 0.2.0 — MIT / Apache-2.0
 - `adler2` 2.0.1 — 0BSD OR MIT OR Apache-2.0
@@ -33,7 +33,6 @@ Generated from `cargo metadata --locked --all-features --format-version 1` on 20
 - `cipher` 0.4.4 — MIT OR Apache-2.0
 - `cmake` 0.1.58 — MIT OR Apache-2.0
 - `const-oid` 0.10.2 — Apache-2.0 OR MIT
-- `const-oid` 0.9.6 — Apache-2.0 OR MIT
 - `core-foundation` 0.10.1 — MIT OR Apache-2.0
 - `core-foundation-sys` 0.8.7 — MIT OR Apache-2.0
 - `core-graphics` 0.25.0 — MIT OR Apache-2.0
@@ -45,23 +44,23 @@ Generated from `cargo metadata --locked --all-features --format-version 1` on 20
 - `crossbeam-utils` 0.8.22 — MIT OR Apache-2.0
 - `crypto-common` 0.1.7 — MIT OR Apache-2.0
 - `crypto-common` 0.2.2 — MIT OR Apache-2.0
-- `curve25519-dalek` 4.1.3 — BSD-3-Clause
+- `curve25519-dalek` 5.1.0 — BSD-3-Clause
 - `curve25519-dalek-derive` 0.1.1 — MIT/Apache-2.0
 - `data-encoding` 2.11.0 — MIT
-- `der` 0.7.10 — Apache-2.0 OR MIT
+- `der` 0.8.3 — Apache-2.0 OR MIT
 - `deranged` 0.5.9 — MIT OR Apache-2.0
 - `digest` 0.10.7 — MIT OR Apache-2.0
 - `digest` 0.11.3 — MIT OR Apache-2.0
 - `doom-fish-utils` 0.3.3 — MIT OR Apache-2.0
 - `dunce` 1.0.5 — CC0-1.0 OR MIT-0 OR Apache-2.0
-- `ed25519` 2.2.3 — Apache-2.0 OR MIT
-- `ed25519-dalek` 2.2.0 — BSD-3-Clause
+- `ed25519` 3.0.0 — Apache-2.0 OR MIT
+- `ed25519-dalek` 3.0.0 — BSD-3-Clause
 - `endi` 1.1.1 — MIT
 - `equivalent` 1.0.3 — Apache-2.0 OR MIT
 - `errno` 0.3.14 — MIT OR Apache-2.0
 - `fastrand` 2.5.0 — Apache-2.0 OR MIT
 - `fdeflate` 0.3.7 — MIT OR Apache-2.0
-- `fiat-crypto` 0.2.9 — MIT OR Apache-2.0 OR BSD-1-Clause
+- `fiat-crypto` 0.3.0 — MIT OR Apache-2.0 OR BSD-1-Clause
 - `find-msvc-tools` 0.1.15 — MIT OR Apache-2.0
 - `flate2` 1.1.11 — MIT OR Apache-2.0
 - `foreign-types` 0.5.0 — MIT/Apache-2.0
@@ -124,8 +123,8 @@ Generated from `cargo metadata --locked --all-features --format-version 1` on 20
 - `phf_generator` 0.14.0 — MIT
 - `phf_macros` 0.14.0 — MIT
 - `phf_shared` 0.14.0 — MIT
-- `pin-project-lite` 0.2.17 — Apache-2.0 OR MIT
-- `pkcs8` 0.10.2 — Apache-2.0 OR MIT
+- `pin-project-lite` 0.2.19 — Apache-2.0 OR MIT
+- `pkcs8` 0.11.0 — Apache-2.0 OR MIT
 - `pkg-config` 0.3.34 — MIT OR Apache-2.0
 - `plist` 1.10.3 — MIT
 - `plist-macro` 0.1.6 — MIT
@@ -155,22 +154,23 @@ Generated from `cargo metadata --locked --all-features --format-version 1` on 20
 - `scopeguard` 1.2.0 — MIT OR Apache-2.0
 - `screencapturekit` 8.0.1 — MIT OR Apache-2.0
 - `semver` 1.0.28 — MIT OR Apache-2.0
-- `serde` 1.0.229 — MIT OR Apache-2.0
-- `serde_core` 1.0.229 — MIT OR Apache-2.0
-- `serde_derive` 1.0.229 — MIT OR Apache-2.0
-- `serde_json` 1.0.151 — MIT OR Apache-2.0
+- `serde` 1.0.230 — MIT OR Apache-2.0
+- `serde_core` 1.0.230 — MIT OR Apache-2.0
+- `serde_derive` 1.0.230 — MIT OR Apache-2.0
+- `serde_json` 1.0.157 — MIT OR Apache-2.0
 - `serde_repr` 0.1.21 — MIT OR Apache-2.0
 - `sha1` 0.10.7 — MIT OR Apache-2.0
 - `sha1` 0.11.0 — MIT OR Apache-2.0
 - `sha2` 0.10.9 — MIT OR Apache-2.0
+- `sha2` 0.11.3 — MIT OR Apache-2.0
 - `shlex` 2.0.1 — MIT OR Apache-2.0
-- `signature` 2.2.0 — Apache-2.0 OR MIT
+- `signature` 3.0.0 — Apache-2.0 OR MIT
 - `simd-adler32` 0.3.10 — MIT
 - `siphasher` 1.0.3 — MIT/Apache-2.0
 - `slab` 0.4.12 — MIT
 - `smallvec` 1.16.5 — MIT OR Apache-2.0
 - `socket2` 0.6.5 — MIT OR Apache-2.0
-- `spki` 0.7.3 — Apache-2.0 OR MIT
+- `spki` 0.8.1 — Apache-2.0 OR MIT
 - `subtle` 2.6.1 — BSD-3-Clause
 - `syn` 2.0.119 — MIT OR Apache-2.0
 - `syn` 3.0.2 — MIT OR Apache-2.0
@@ -229,7 +229,7 @@ Generated from `cargo metadata --locked --all-features --format-version 1` on 20
 - `wit-bindgen` 0.57.1 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 - `x11rb` 0.14.0 — MIT OR Apache-2.0
 - `x11rb-protocol` 0.14.0 — MIT OR Apache-2.0
-- `x25519-dalek` 2.0.1 — BSD-3-Clause
+- `x25519-dalek` 3.0.0 — BSD-3-Clause
 - `zbus` 6.1.0 — MIT
 - `zbus_macros` 6.1.0 — MIT
 - `zbus_utils` 6.0.0 — MIT
@@ -237,7 +237,6 @@ Generated from `cargo metadata --locked --all-features --format-version 1` on 20
 - `zerocopy` 0.8.63 — BSD-2-Clause OR Apache-2.0 OR MIT
 - `zerocopy-derive` 0.8.63 — BSD-2-Clause OR Apache-2.0 OR MIT
 - `zeroize` 1.9.0 — Apache-2.0 OR MIT
-- `zeroize_derive` 1.5.0 — Apache-2.0 OR MIT
 - `zlib-rs` 0.6.8 — Zlib
 - `zmij` 1.0.23 — MIT
 - `zruntime` 0.2.1 — MIT
