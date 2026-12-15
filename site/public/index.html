@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Praefectus · Computer use for Rust</title>
+<meta name="description" content="Inspect controls and execute authorized actions on macOS, Windows and Linux. Open-source Rust library and JSON CLI, with experimental iPhone support.">
+<link rel="icon" href="/cursor.svg">
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; min-height: 100svh; padding: clamp(20px, 4vw, 60px); display: grid;
+    grid-template-rows: 1fr auto 1fr; color: #161616; background: #fafafa;
+    font: 15px/1.5 'Helvetica Neue', Helvetica, sans-serif }
+  header, footer, nav, button { display: flex; align-items: center; gap: 1.6em }
+  header, footer { justify-content: space-between; flex-wrap: wrap; gap: .5em 1em }
+  header { align-self: start }
+  footer { align-self: end; color: #595959; font-size: 14px }
+  a { color: inherit; text-decoration: underline transparent; text-underline-offset: .3em; padding-block: .6em }
+  a:hover, a:focus-visible { text-decoration-color: currentColor }
+  main { text-align: center; padding-block: 3rem 4rem }
+  h1 { margin: .12em 0 .22em; font: 400 clamp(3rem, 16vw, 9rem)/1 'Times New Roman', Times, serif; letter-spacing: -.045em; padding-right: .045em }
+  p { max-width: 31em; margin: 0 auto 2em; text-wrap: balance; font-size: clamp(17px, 2vw, 21px); letter-spacing: -.02em; color: #444 }
+  button { position: relative; margin: auto; padding: 15px 19px; font: 14px/1.5 Menlo, Consolas, monospace;
+    background: #161616; color: white; cursor: pointer; border: 0; border-radius: 5px }
+  button:hover { background: #343434 }
+  button:active { transform: translateY(1px) }
+  button:focus-visible { outline: 2px solid black; outline-offset: 4px }
+  code { font: inherit; user-select: all }
+  output { display: block; position: absolute; inset: calc(100% + 8px) 0 auto; color: #444; font: 14px/1.5 'Helvetica Neue', Helvetica, sans-serif }
+  @media (max-width: 520px) {
+    nav { gap: 1.1em }
+    header, footer { font-size: 13px }
+    footer { justify-content: center; flex-direction: column }
+    button { gap: 1em; font-size: 13px; padding: 14px }
+  }
+</style>
+<header>
+  <a href="https://crates.io/crates/praefectus">crates.io ↗</a>
+  <nav aria-label="Resources">
+    <a href="https://github.com/softwarecorporation/praefectus#readme">Quick start</a>
+    <a href="https://docs.rs/praefectus/latest/praefectus/">Rust API</a>
+    <a href="https://github.com/softwarecorporation/praefectus">GitHub ↗</a>
+  </nav>
+</header>
+<main>
+  <img width="108" height="108" src="/cursor.svg" alt="">
+  <h1>Praefectus</h1>
+  <p>A Rust library and JSON CLI for controlling desktop apps. Your host decides which actions to allow.</p>
+  <button type="button" aria-label="Copy cargo add praefectus">
+    <code>cargo add praefectus</code>
+    <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+      <rect x="6" y="6" width="10" height="10" rx="1.5"/><path d="M12 4V3q0-1-1-1H3q-1 0-1 1v8q0 1 1 1h1"/>
+    </svg>
+    <output aria-live="polite"></output>
+  </button>
+</main>
+<footer>
+  <a href="https://tsc.hk">The Software Company of Hong Kong</a>
+  <a href="https://github.com/softwarecorporation/praefectus/tree/main/native/iphone">iPhone guide (experimental) ↗</a>
+</footer>
+<script>
+  const button = document.querySelector('button');
+  const statusText = document.querySelector('output');
+  const command = document.querySelector('code');
+  let reset;
+  button.onclick = async () => {
+    clearTimeout(reset);
+    try {
+      await navigator.clipboard.writeText(command.textContent);
+      statusText.value = 'Copied';
+    } catch {
+      window.getSelection().selectAllChildren(command);
+      statusText.value = 'Copy the selected command';
+    }
+    reset = setTimeout(() => statusText.value = '', 2500);
+  };
+</script>
+</html>
