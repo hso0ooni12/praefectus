@@ -98,6 +98,8 @@ The Swift host signs each submitted request with a device-only Keychain key. The
 
 **Stop cannot undo a dispatched action.** `succeeded` means unverified delivery, not proof of the intended effect. For `outcome_unknown`, a disconnect, or an interrupted action, inspect the phone first. Never retry automatically. Even starting the display stream can affect the device.
 
+If display streaming fails to start, Home and opt-in dynamic taps and text can still try HID once after a fresh frame check. A successful write records `iphone_hid_without_stream` in `fallback_chain`. Check the next screenshot: the phone can accept a write without routing it to the app.
+
 Revocation does not erase the pairing record, `screen.png`, or the operation ledger `operations.jsonl`. Protect the app's private files and test results. Never log the plist or enable verbose `idevice` tracing.
 
 ## Troubleshoot a failed operation

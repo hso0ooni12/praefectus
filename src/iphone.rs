@@ -811,6 +811,7 @@ impl Executor for IphoneExecutor {
             return Err(fail(FailureCode::Unsupported, EffectKnowledge::NoEffect));
         }
         let mut started = false;
+        let mut fallback_chain = Vec::new();
         let result = self.run(cancellation, deadline, async |device| {
             validate_action(action, self.session().has_pasteboard())?;
             if let (Action::Application { name, .. }, ResolvedTarget::None) = (action, target) {
@@ -849,11 +850,15 @@ impl Executor for IphoneExecutor {
             {
                 started = true;
                 device.media = None;
-                // Home is a consumer button, not a touch. If display streaming is
-                // refused, we can still send the first (and only) press via Indigo.
+                // No input has been sent yet. Some phones still route HID without
+                // a display stream. Keep the final capture and fence in perform.
                 match Media::start(device).await {
                     Ok(media) => device.media = Some(media),
-                    Err(_) if is_home(action) => {}
+                    Err(_)
+                        if is_home(action) || dynamic_input(action, device.allow_dynamic_input) =>
+                    {
+                        fallback_chain.push("iphone_hid_without_stream".into());
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -863,7 +868,7 @@ impl Executor for IphoneExecutor {
         match result {
             Ok(()) => Ok(DispatchReceipt {
                 backend: BACKEND.into(),
-                fallback_chain: vec![],
+                fallback_chain,
             }),
             Err(error) => {
                 let effect = if started {
@@ -890,7 +895,7 @@ impl Executor for IphoneExecutor {
 
 fn direct_text(action: &Action) -> bool {
     matches!(action, Action::TypeText { text, press_return: false, .. }
-        if text.len() <= 128 && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b' '))
+        if text.len() <= 128 && text.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b' ' | b'.' | b'-' | b'/')))
 }
 
 fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), ProtocolError> {
@@ -1156,6 +1161,9 @@ async fn perform(
                 check_protocol_boundary(cancellation, deadline)?;
                 let usage = match c {
                     b' ' => 0x2c,
+                    b'-' => 0x2d,
+                    b'.' => 0x37,
+                    b'/' => 0x38,
                     b'0' => 0x27,
                     b'1'..=b'9' => c - b'1' + 0x1e,
                     _ => c.to_ascii_lowercase() - b'a' + 4,
@@ -1341,6 +1349,7 @@ mod tests {
         assert!(
             validate_action(&typing("Ab1 ".repeat(32), false), session.has_pasteboard()).is_ok()
         );
+        assert!(validate_action(&typing("example-site.org/docs".into(), false), false).is_ok());
         let fallback = [
             typing("a".repeat(129), false),
             typing("!".into(), false),

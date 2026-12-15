@@ -143,7 +143,7 @@ The owner-selected iPhone 13 on iOS 16.3.1 returned a 1170×2532 PNG through the
 
 On a separate physical iPhone, an on-device host used CoreDevice to capture the screen, activate a UIKit button and type into a focused field. The executor checks pixels by default. Hosts that opt into `IphoneConfig::allow_dynamic_input()` accept that taps and text can reach a different control if the screen or focus changes.
 
-With native input, `type_text` sends up to 128 ASCII letters, digits or spaces directly without changing the clipboard. Longer text, other characters or a trailing Return require the pasteboard service and replace the clipboard. Set `clear` to false and omit `delay_ms` for both paths.
+With native input, `type_text` sends up to 128 ASCII letters, digits, spaces, periods, hyphens or slashes directly without changing the clipboard. Direct typing assumes a US keyboard layout. Longer text, other characters or a trailing Return require the pasteboard service and replace the clipboard. Set `clear` to false and omit `delay_ms` for both paths.
 
 The reference host signs each action within a 15-minute session and offers optional per-action confirmation. Device-service code is MIT-licensed, the library remains ISC, and no AGPL code is included. The vulnerable RSA path is removed without an advisory exception. This feature adds no phone CLI command and no XCTest fallback. See the reference host documentation for credential metadata, setup instructions, and remaining device-validation blockers.
 
