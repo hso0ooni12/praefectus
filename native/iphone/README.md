@@ -37,12 +37,12 @@ The optional `iphone` library feature provides `IphoneConfig`, `IphoneExecutor`,
 | Swipe | Left-button drag between two coordinates from the same screenshot. |
 | Scroll | One directional swipe, amount 1, in any of four directions. Edge coordinates can produce a shorter gesture. |
 | Keys | One Home, Return, Backspace, or Escape. No arbitrary hotkeys. |
-| Text | Paste or `type_text` through the device clipboard and Command-V. Replaces clipboard contents. No clear or typing delay. Optional Return is supported by the library. |
+| Text | `type_text` without Return types up to 128 ASCII letters, digits and spaces directly on a US keyboard layout. Other supported text and explicit `paste` replace the device clipboard and use Command-V. |
 | App navigation | Launch a bundle identifier, or Home. No app installation, force quit, or window management. |
 
 The reference UI exposes Tap, Swipe, Scroll down, Paste text, Home, and Launch app. Other implemented variants are library APIs. Discovery reports counts in the reference UI; the library returns the identifiers.
 
-Capabilities reflect advertised services, not proof that those services accept input. The native HID path needs a DisplayService media session and compatible CoreDevice services. There is no XCTest fallback. Older iOS versions that lack these services are unsupported for this input path. No iOS version has been physically validated for CoreDevice observation or input through this implementation.
+Capabilities reflect advertised services, not proof that those services accept input. The native HID path needs a DisplayService media session and compatible CoreDevice services. There is no XCTest fallback. On one physical iPhone, a host using the executor verified a button press through both UIKit and a new screenshot, then verified direct typing against the field value without changing the clipboard.
 
 ## Selected iPhone 13 compatibility
 
@@ -90,7 +90,7 @@ The Swift host stores its Ed25519 signing key and imported device pairing record
 
 Swift automatically signs each submitted proposal within the active lease. Every grant expires within 15 seconds and no later than the lease. Rust receives only the pinned public key and signed request. Reconnection creates a new session identity and rejects old-session requests. **Stop and revoke**, app termination, or lease expiry prevents further input under that session. Background-task expiry also revokes the session. Stop cannot undo an effect already dispatched. The ordinary `Engine` still verifies every grant and owns durable at-most-once dispatch. Neither pairing nor host authority configuration is a model action parameter. Other library hosts retain their own approval policy; the engine does not default to auto-authorization.
 
-Input requires the latest screenshot, captured within 30 seconds. The executor rechecks device-bound geometry, decoded pixel content, snapshot identity, and coordinate bounds before dispatch. Swipe endpoints share the same fence. Full-screen changes, including clocks and animations, can invalidate a target. Screen comparisons are boundary checks, not a guarantee that the display cannot change during input.
+Input requires the latest screenshot, captured within 30 seconds. By default, the executor rechecks device-bound geometry, decoded pixels, snapshot identity and coordinate bounds. Swipe endpoints share the same fence. A trusted host can opt into `IphoneConfig::allow_dynamic_input()` for animated screens. This skips live pixel equality for taps, typing and paste only. It still checks the signed snapshot and current display geometry. A moving control or a focus change can redirect input, so check the result before continuing.
 
 Input uses the shared device's global pointer route. `background_only` and the global-input restriction refuse it. The reference app uses interactive requests with no outcome verification. Successful delivery is `executed_unverified`, not proof that the intended app effect occurred. Transport interruption after a possible effect is `outcome_unknown`; inspect the phone before any retry. Stream setup itself can have an effect, so its failures are also conservatively unknown. Reconnect after a broken session.
 

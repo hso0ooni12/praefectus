@@ -49,9 +49,18 @@ type Wire = Box<dyn ReadWrite>;
 pub struct IphoneConfig {
     endpoint: SocketAddr,
     pairing: RpPairingFile,
+    allow_dynamic_input: bool,
 }
 
 impl IphoneConfig {
+    /// Allow taps and text entry across pixel changes on the same display.
+    /// A moved control or a change of focus can redirect input. Off by default.
+    #[must_use]
+    pub fn allow_dynamic_input(mut self) -> Self {
+        self.allow_dynamic_input = true;
+        self
+    }
+
     /// The port is the phone's current RemotePairing port, obtained during setup.
     pub fn on_phone(port: u16, pairing_plist: &[u8]) -> Result<Self, ProtocolError> {
         Self::computer_assisted(
@@ -81,7 +90,11 @@ impl IphoneConfig {
                 "pairing record lacks a trusted device identity; export over USB first".into(),
             ));
         }
-        Ok(Self { endpoint, pairing })
+        Ok(Self {
+            endpoint,
+            pairing,
+            allow_dynamic_input: false,
+        })
     }
 }
 
@@ -206,6 +219,7 @@ struct Device {
     rsd: RsdHandshake,
     capture: ScreenCaptureServiceClient<Wire>,
     display: Option<(String, i64)>,
+    allow_dynamic_input: bool,
     last: Option<CoordinateObservation>,
     media: Option<Media>,
     broken: bool,
@@ -323,6 +337,7 @@ impl IphoneExecutor {
                     rsd,
                     capture,
                     display: None,
+                    allow_dynamic_input: config.allow_dynamic_input,
                     last: None,
                     media: None,
                     broken: false,
@@ -567,7 +582,6 @@ fn validate_fence(
         || display_geometry_hash != &record.display_geometry_hash
         || snapshot_content_hash != &record.snapshot_content_hash
         || live.display_geometry_hash != record.display_geometry_hash
-        || live.snapshot_content_hash != record.snapshot_content_hash
         || *x < 0
         || *y < 0
         || *x >= display.width
@@ -576,6 +590,29 @@ fn validate_fence(
         return Err(stale());
     }
     Ok(NativePoint { x: *x, y: *y })
+}
+
+fn dynamic_input(action: &Action, enabled: bool) -> bool {
+    enabled
+        && matches!(
+            action,
+            Action::Click { .. } | Action::TypeText { .. } | Action::Paste { .. }
+        )
+}
+
+fn validate_action_frame(
+    record: &CoordinateObservation,
+    live: &CoordinateObservation,
+    target: &TargetRef,
+    action: &Action,
+    allow_dynamic_input: bool,
+) -> Result<NativePoint, ProtocolError> {
+    if !dynamic_input(action, allow_dynamic_input)
+        && live.snapshot_content_hash != record.snapshot_content_hash
+    {
+        return Err(stale());
+    }
+    validate_fence(record, live, target)
 }
 
 impl Executor for IphoneExecutor {
@@ -677,9 +714,16 @@ impl Executor for IphoneExecutor {
             return Ok(ResolvedTarget::None);
         }
         self.run(cancellation, deadline, async |device| {
-            let (_, live) = capture(device).await?;
-            let record = device.last.as_ref().ok_or_else(stale)?;
-            validate_fence(record, &live, target)?;
+            let record = device.last.clone().ok_or_else(stale)?;
+            validate_fence(&record, &record, target)?;
+            if !device.allow_dynamic_input {
+                let (_, live) = capture(device).await?;
+                if live.snapshot_content_hash != record.snapshot_content_hash
+                    || live.display_geometry_hash != record.display_geometry_hash
+                {
+                    return Err(stale());
+                }
+            }
             Ok(ResolvedTarget::IphoneCoordinates(target.clone()))
         })
     }
@@ -730,16 +774,24 @@ impl Executor for IphoneExecutor {
                     "iPhone action requires a fenced coordinate".into(),
                 ));
             };
-            let (_, live) = capture(device).await?;
             let record = device.last.clone().ok_or_else(stale)?;
-            validate_fence(&record, &live, target)?;
+            validate_fence(&record, &record, target)?;
             if let Action::Drag { to, .. } = action {
-                validate_fence(&record, &live, to)?;
+                validate_fence(&record, &record, to)?;
+            }
+            if !dynamic_input(action, device.allow_dynamic_input) {
+                let (_, live) = capture(device).await?;
+                validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
             }
             // Stream negotiation itself is an externally visible device effect.
             check_protocol_boundary(cancellation, deadline)?;
             started = true;
-            if device.media.is_none() {
+            if device
+                .media
+                .as_ref()
+                .is_none_or(|media| media.video.is_finished())
+            {
+                device.media = None;
                 device.media = Some(Media::start(device).await?);
             }
             check_protocol_boundary(cancellation, deadline)?;
@@ -918,11 +970,19 @@ async fn perform(
         .connect(&mut device.adapter)
         .await
         .map_err(|_| service_error())?;
+    if matches!(action, Action::Press { key, .. } if key == "home") {
+        // Indigo's handshake is one-way. A round trip on the same tunnel fences delivery.
+        touch
+            .list_connected_services()
+            .await
+            .map_err(|_| service_error())?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let record = device.last.clone().ok_or_else(stale)?;
     let (_, live) = capture(device).await?;
-    let record = device.last.as_ref().ok_or_else(stale)?;
-    let point = validate_fence(record, &live, target)?;
+    let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
     let destination = if let Action::Drag { to, .. } = action {
-        Some(validate_fence(record, &live, to)?)
+        Some(validate_fence(&record, &live, to)?)
     } else {
         None
     };
@@ -1148,6 +1208,42 @@ mod tests {
         assert!(validate_fence(&changed, record, &target).is_err());
     }
 
+    #[test]
+    fn taps_and_text_accept_pixel_changes_only_on_the_same_display() {
+        let screen = screen();
+        let record = screen.coordinates();
+        let target = screen.target(75, 450).unwrap();
+        let mut changed = record.clone();
+        changed.snapshot_content_hash = "c".repeat(64);
+        let tap = Action::Click {
+            button: MouseButton::Left,
+            count: 1,
+            allow_coordinate_fallback: false,
+        };
+        let scroll = Action::Scroll {
+            direction: Direction::Down,
+            amount: 1,
+        };
+        assert!(validate_action_frame(record, &changed, &target, &scroll, true).is_err());
+        let mut moved = changed.clone();
+        moved.display_geometry_hash = "d".repeat(64);
+        for action in [
+            tap,
+            Action::Paste { text: "a".into() },
+            Action::TypeText {
+                text: "a".into(),
+                clear: false,
+                press_return: false,
+                delay_ms: None,
+            },
+        ] {
+            assert!(validate_action_frame(record, &changed, &target, &action, false).is_err());
+            let point = validate_action_frame(record, &changed, &target, &action, true).unwrap();
+            assert_eq!((point.x, point.y), (75, 450));
+            assert!(validate_action_frame(record, &moved, &target, &action, true).is_err());
+        }
+    }
+
     fn palette_png(palette: &[u8], note: &str) -> Vec<u8> {
         let mut bytes = vec![];
         {
@@ -1237,6 +1333,7 @@ mod tests {
         let config = IphoneConfig {
             endpoint: listener.local_addr().unwrap(),
             pairing: RpPairingFile::generate("cancel-test"),
+            allow_dynamic_input: false,
         };
         let token = CancellationToken::default();
         let result = IphoneExecutor::connect_cancellable(config, &token, |stage| {
