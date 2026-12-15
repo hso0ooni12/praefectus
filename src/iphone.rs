@@ -973,6 +973,42 @@ async fn perform(
             };
             keyboard(device, &[code]).await
         }
+        Action::TypeText {
+            text,
+            press_return: false,
+            ..
+        } if text.len() <= 128 && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b' ') => {
+            for c in text.bytes() {
+                check_protocol_boundary(cancellation, deadline)?;
+                let usage = match c {
+                    b' ' => 0x2c,
+                    b'0' => 0x27,
+                    b'1'..=b'9' => c - b'1' + 0x1e,
+                    _ => c.to_ascii_lowercase() - b'a' + 4,
+                };
+                if c.is_ascii_uppercase() {
+                    keys.send_keyboard(0xe1, ButtonState::Down)
+                        .await
+                        .map_err(|_| service_error())?;
+                }
+                for state in [ButtonState::Down, ButtonState::Up] {
+                    keys.send_keyboard(usage.into(), state)
+                        .await
+                        .map_err(|_| service_error())?;
+                }
+                if c.is_ascii_uppercase() {
+                    keys.send_keyboard(0xe1, ButtonState::Up)
+                        .await
+                        .map_err(|_| service_error())?;
+                }
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+            touch
+                .list_connected_services()
+                .await
+                .map_err(|_| service_error())?;
+            Ok(())
+        }
         Action::Paste { text } | Action::TypeText { text, .. } => {
             let mut paste: PasteboardServiceClient<Wire> = device
                 .rsd
