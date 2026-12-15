@@ -205,6 +205,7 @@ struct Device {
     adapter: AdapterHandle,
     rsd: RsdHandshake,
     capture: ScreenCaptureServiceClient<Wire>,
+    display: Option<(String, i64)>,
     last: Option<CoordinateObservation>,
     media: Option<Media>,
     broken: bool,
@@ -321,6 +322,7 @@ impl IphoneExecutor {
                     adapter,
                     rsd,
                     capture,
+                    display: None,
                     last: None,
                     media: None,
                     broken: false,
@@ -397,7 +399,22 @@ impl IphoneExecutor {
         cancellation: &CancellationToken,
         deadline: i64,
     ) -> Result<IphoneScreen, ProtocolError> {
+        self.observe_display(None, cancellation, deadline)
+    }
+
+    /// The host pairs CoreDevice's screenshot and video IDs from the same integrated display.
+    pub fn observe_display(
+        &self,
+        display: Option<(String, i64)>,
+        cancellation: &CancellationToken,
+        deadline: i64,
+    ) -> Result<IphoneScreen, ProtocolError> {
         self.run(cancellation, deadline, async |device| {
+            if device.display != display {
+                device.last = None;
+                device.media = None;
+                device.display = display;
+            }
             let (png, coordinates) = capture(device).await?;
             device.last = Some(coordinates.clone());
             Ok(IphoneScreen { png, coordinates })
@@ -457,12 +474,17 @@ async fn bounded<T>(
 }
 
 async fn capture(device: &mut Device) -> Result<(Vec<u8>, CoordinateObservation), ProtocolError> {
+    let display = device.display.as_ref().map(|(id, _)| id.as_str());
     let png = device
         .capture
-        .take_screenshot(None, ImageFormat::Png)
+        .take_screenshot(display, ImageFormat::Png)
         .await
         .map_err(|_| service_error())?;
-    let screen = screen_from_png(png, &device.rsd.uuid)?;
+    let mut screen = screen_from_png(png, &device.rsd.uuid)?;
+    if let Some(route) = &device.display {
+        let geometry = &mut screen.coordinates.display_geometry_hash;
+        *geometry = hash_serializable(&(&*geometry, route))?;
+    }
     Ok((screen.png, screen.coordinates))
 }
 
@@ -797,7 +819,8 @@ fn validate_action(action: &Action) -> Result<(), ProtocolError> {
 }
 
 struct Media {
-    tasks: Vec<JoinHandle<()>>,
+    audio: JoinHandle<()>,
+    video: JoinHandle<()>,
     _client: DisplayServiceClient<Wire>,
 }
 
@@ -852,35 +875,29 @@ impl Media {
                 50001,
                 offer,
                 140,
-                1,
+                device.display.as_ref().map_or(1, |(_, id)| *id),
                 session,
             ))
             .await
             .map_err(|_| service_error())?;
-        let mut tasks = Vec::new();
-        for socket in [audio, video] {
-            tasks.push(tokio::spawn(
-                async move { while socket.recv().await.is_ok() {} },
-            ));
-        }
-        // Own the tasks before yielding so cancellation aborts them too.
-        let media = Self {
-            tasks,
+        // HID accepts writes even if the display stream hasn't started routing input.
+        tokio::time::timeout(Duration::from_secs(3), video.recv())
+            .await
+            .map_err(|_| service_error())?
+            .map_err(|_| service_error())?;
+        // backboardd rematches the input devices after display streaming starts.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(Self {
+            audio: tokio::spawn(async move { while audio.recv().await.is_ok() {} }),
+            video: tokio::spawn(async move { while video.recv().await.is_ok() {} }),
             _client: client,
-        };
-        // Allow the device to publish the authenticated touchscreen surface.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        Ok(media)
-    }
-    fn stop_draining(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
+        })
     }
 }
 impl Drop for Media {
     fn drop(&mut self) {
-        self.stop_draining();
+        self.audio.abort();
+        self.video.abort();
     }
 }
 
@@ -918,10 +935,10 @@ async fn perform(
             let (end_x, end_y) = match (action, destination.as_ref()) {
                 (Action::Drag { .. }, Some(to)) => hid_point(to, display),
                 (Action::Scroll { direction, .. }, _) => match direction {
-                    Direction::Down => (x, y.saturating_sub(8192)),
-                    Direction::Up => (x, y.saturating_add(8192).min(32767)),
-                    Direction::Right => (x.saturating_sub(8192), y),
-                    Direction::Left => (x.saturating_add(8192).min(32767), y),
+                    Direction::Down => (x, y.saturating_sub(16384)),
+                    Direction::Up => (x, y.saturating_add(16384)),
+                    Direction::Right => (x.saturating_sub(16384), y),
+                    Direction::Left => (x.saturating_add(16384), y),
                 },
                 _ => return Err(stale()),
             };
@@ -934,9 +951,19 @@ async fn perform(
             keys.send_button(0x0c, 0x40, ButtonState::Down)
                 .await
                 .map_err(|_| service_error())?;
-            keys.send_button(0x0c, 0x40, ButtonState::Up)
-                .await
-                .map_err(|_| service_error())
+            // Release even when the caller cancels while the button is down.
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    touch.list_connected_services(),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                keys.send_button(0x0c, 0x40, ButtonState::Up).await
+            })
+            .await
+            .map_err(|_| service_error())?
+            .map_err(|_| service_error())
         }
         Action::Press { key, .. } => {
             let code = match key.as_str() {
@@ -975,10 +1002,11 @@ async fn perform(
 }
 
 fn hid_point(point: &NativePoint, display: &DisplayGeometry) -> (u16, u16) {
-    (
-        (point.x * 32767 / (display.width - 1).max(1)) as u16,
-        (point.y * 32767 / (display.height - 1).max(1)) as u16,
-    )
+    let axis = |pixel: i64, size: i64| {
+        let span = (size - 1).max(1);
+        ((pixel * i64::from(u16::MAX) + span / 2) / span) as u16
+    };
+    (axis(point.x, display.width), axis(point.y, display.height))
 }
 
 async fn keyboard(device: &mut Device, usages: &[u16]) -> Result<(), ProtocolError> {
@@ -1053,22 +1081,24 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_targets_reject_changed_pixels_geometry_age_and_foreign_snapshots() {
+    fn screenshot_targets_reject_forged_content_geometry_age_and_foreign_snapshots() {
         let screen = screen();
         let target = screen.target(75, 450).unwrap();
         let record = screen.coordinates();
         let point = validate_fence(record, record, &target).unwrap();
         assert_eq!((point.x, point.y), (75, 450));
-        assert_eq!(hid_point(&point, &record.displays[0]), (8191, 24575));
+        assert_eq!(hid_point(&point, &record.displays[0]), (16384, 49151));
+        let center = NativePoint { x: 150, y: 300 };
+        assert_eq!(hid_point(&center, &record.displays[0]), (32768, 32768));
         assert!(screen.target(-1, 0).is_err());
         assert!(screen.target(301, 0).is_err());
         assert!(screen.target(0, 601).is_err());
         let edge = screen.target(300, 600).unwrap();
         let edge = validate_fence(record, record, &edge).unwrap();
-        assert_eq!(hid_point(&edge, &record.displays[0]), (32767, 32767));
+        assert_eq!(hid_point(&edge, &record.displays[0]), (65535, 65535));
         let mut changed = record.clone();
         changed.snapshot_content_hash = "c".repeat(64);
-        assert!(validate_fence(record, &changed, &target).is_err());
+        assert!(validate_fence(&changed, &changed, &target).is_err());
         changed = record.clone();
         changed.display_geometry_hash = "d".repeat(64);
         assert!(validate_fence(record, &changed, &target).is_err());
