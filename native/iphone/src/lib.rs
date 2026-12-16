@@ -1,5 +1,5 @@
 //! Reference phone host bridge. The Swift host owns approval and the signing key.
-eqswift::setup!();
+uniffi_macros::setup_scaffolding!();
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -360,7 +360,7 @@ fn call(command: Command) -> Result<Value, ()> {
     }
 }
 
-#[eqswift::export]
+#[uniffi_macros::export]
 pub fn phone_call(input: Vec<u8>) -> Vec<u8> {
     let result = std::panic::catch_unwind(|| {
         if input.len() > 256 * 1024 {
@@ -384,7 +384,7 @@ pub fn phone_call(input: Vec<u8>) -> Vec<u8> {
     envelope.to_string().into_bytes()
 }
 
-#[eqswift::export]
+#[uniffi_macros::export]
 pub fn phone_cancel() {
     if let Ok(token) = CANCELLATION.get_or_init(Mutex::default).lock() {
         token.cancel();
@@ -392,7 +392,7 @@ pub fn phone_cancel() {
 }
 
 /// Start a new host operation only after the previous operation has returned.
-#[eqswift::export]
+#[uniffi_macros::export]
 pub fn phone_begin() {
     STAGE.store(0, Ordering::Relaxed);
     if let Ok(mut token) = CANCELLATION.get_or_init(Mutex::default).lock() {
@@ -401,7 +401,7 @@ pub fn phone_begin() {
 }
 
 /// Progress only; polling must not wait on the host lock held during connect.
-#[eqswift::export]
+#[uniffi_macros::export]
 pub fn phone_stage() -> u8 {
     STAGE.load(Ordering::Relaxed)
 }

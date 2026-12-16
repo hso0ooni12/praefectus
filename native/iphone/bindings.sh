@@ -15,7 +15,7 @@ lib="$CARGO_TARGET_DIR/$target/$profile"
 out="$lib/$module"
 cargo eqswift build --locked --manifest-path "$manifest" --package "$package" --static \
     --target "$target" --out-dir "$out" ${flags[@]+"${flags[@]}"}
-# Both archives include eqswift's example module. Only expose this crate.
+# Expose the generated FFI module through Swift's default module map path.
 crate=${package//-/_}
 cp "$out/${crate}FFI.modulemap" "$out/module.modulemap"
 xcrun --sdk "$sdk" swiftc -target "$triple" -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" \
