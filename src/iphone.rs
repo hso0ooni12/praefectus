@@ -699,7 +699,7 @@ impl IphoneExecutor {
             } else {
                 changed
             };
-            let (controls, ax_status) = match (&subscription, coordinates.displays.first()) {
+            let (controls, ax_status) = match (&mut subscription, coordinates.displays.first()) {
                 (Some(ax), Some(panel)) if live => {
                     ax.sample(since, panel.width as f64 / panel.height as f64)
                 }

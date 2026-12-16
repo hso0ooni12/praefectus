@@ -44,6 +44,7 @@ enum Update {
 
 pub(super) struct Subscription {
     started: Instant,
+    cutoff: Instant,
     updates: watch::Receiver<Update>,
 }
 
@@ -56,8 +57,10 @@ impl Subscription {
             async move || Some(Box::new(adapter.connect(port).await.ok()?) as Wire),
             tx,
         ));
+        let started = Instant::now();
         Self {
-            started: Instant::now(),
+            started,
+            cutoff: started,
             updates,
         }
     }
@@ -107,13 +110,17 @@ impl Subscription {
         }
     }
 
-    pub fn sample(&self, since: Instant, aspect: f64) -> (serde_json::Value, AxStatus) {
+    pub fn sample(&mut self, since: Instant, aspect: f64) -> (serde_json::Value, AxStatus) {
+        // Identical images may lower `since`, even after a changed capture was pending.
+        self.cutoff = self.cutoff.max(since);
         let status = if self.updates.has_changed().is_err() {
             AxStatus::Disconnected
         } else {
             match &*self.updates.borrow() {
                 Update::Waiting(status) => *status,
-                Update::Snapshot(at, _) if *at <= since || at.elapsed() >= FRESH => AxStatus::Stale,
+                Update::Snapshot(at, _) if *at <= self.cutoff || at.elapsed() >= FRESH => {
+                    AxStatus::Stale
+                }
                 Update::Snapshot(_, controls) => match controls.first() {
                     None => AxStatus::NoControls,
                     Some(first) if (first.aspect / aspect - 1.0).abs() < 0.01 => {

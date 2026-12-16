@@ -152,7 +152,11 @@ async fn slow_capture_renews_an_expiring_push_without_restarting_the_image() {
     let started = Instant::now() - Duration::from_secs(1);
     let (old, updates) =
         watch::channel(snapshot(Instant::now() - FRESH + Duration::from_millis(50)));
-    let mut slot = Some(Subscription { started, updates });
+    let mut slot = Some(Subscription {
+        started,
+        cutoff: started,
+        updates,
+    });
     let (new, rx) = watch::channel(Update::Waiting(AxStatus::Pending));
     let frame = tokio::time::timeout(
         Duration::from_secs(2),
@@ -161,6 +165,7 @@ async fn slow_capture_renews_an_expiring_push_without_restarting_the_image() {
             started - FRESH,
             || Subscription {
                 started: Instant::now(),
+                cutoff: Instant::now(),
                 updates: rx.clone(),
             },
             async {
@@ -184,6 +189,7 @@ async fn input_boundary_discards_even_a_late_push_and_does_not_wait_for_ax() {
     let (old, updates) = watch::channel(snapshot(Instant::now()));
     let mut slot = Some(Subscription {
         started: changed - FRESH,
+        cutoff: changed - FRESH,
         updates,
     });
     let (_new, rx) = watch::channel(Update::Waiting(AxStatus::Pending));
@@ -192,6 +198,7 @@ async fn input_boundary_discards_even_a_late_push_and_does_not_wait_for_ax() {
         changed,
         || Subscription {
             started: Instant::now(),
+            cutoff: Instant::now(),
             updates: rx.clone(),
         },
         async {},
@@ -205,13 +212,42 @@ async fn input_boundary_discards_even_a_late_push_and_does_not_wait_for_ax() {
 }
 
 #[test]
+fn pending_sample_preserves_changed_capture_cutoff_for_identical_images() {
+    let now = Instant::now();
+    let started = now - Duration::from_secs(1);
+    let capture_started = now - Duration::from_millis(50);
+    let (tx, updates) = watch::channel(Update::Waiting(AxStatus::Pending));
+    let mut ax = Subscription {
+        started,
+        cutoff: started,
+        updates,
+    };
+    assert_eq!(
+        ax.sample(capture_started, 0.5),
+        (serde_json::Value::Null, AxStatus::Pending)
+    );
+    tx.send_replace(snapshot(now - Duration::from_millis(100)));
+    assert_eq!(
+        ax.sample(started, 0.5),
+        (serde_json::Value::Null, AxStatus::Stale)
+    );
+    tx.send_replace(snapshot(now));
+    let (controls, status) = ax.sample(started, 0.5);
+    assert_eq!(status, AxStatus::Ready);
+    assert_eq!(controls.as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn status_is_content_free_and_never_returns_controls_outside_frame_bounds() {
     let at = Instant::now();
     let started = at - Duration::from_secs(1);
     let (tx, updates) = watch::channel(snapshot(at));
-    let ax = Subscription { started, updates };
+    let mut ax = Subscription {
+        started,
+        cutoff: started,
+        updates,
+    };
     let null = serde_json::Value::Null;
-    assert_eq!(ax.sample(at, 0.5), (null.clone(), AxStatus::Stale));
     assert_eq!(
         ax.sample(started, 2.0),
         (null.clone(), AxStatus::GeometryMismatch)
@@ -222,8 +258,10 @@ fn status_is_content_free_and_never_returns_controls_outside_frame_bounds() {
     );
     tx.send_replace(snapshot(at - FRESH));
     assert_eq!(ax.sample(started, 0.5), (null.clone(), AxStatus::Stale));
+    tx.send_replace(snapshot(at));
+    assert_eq!(ax.sample(at, 0.5), (null.clone(), AxStatus::Stale));
     drop(tx);
-    assert_eq!(ax.sample(started, 0.5), (null, AxStatus::Disconnected));
+    assert_eq!(ax.sample(at, 0.5), (null, AxStatus::Disconnected));
 }
 
 #[test]
