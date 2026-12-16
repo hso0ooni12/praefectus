@@ -37,7 +37,7 @@ enum Command {
     PrepareImage {
         port: u16,
         pairing_plist: String,
-        restore: PathBuf,
+        restore: Option<PathBuf>,
     },
     InstallImage {
         identifier: String,
@@ -146,12 +146,16 @@ fn call(command: Command) -> Result<Value, ()> {
             if host.is_some()
                 || slot.is_some()
                 || token.is_cancelled()
-                || !restore.is_absolute()
+                || restore.as_ref().is_some_and(|path| !path.is_absolute())
                 || PAIRING.lock().map_err(|_| ())?.is_some()
             {
                 return Err(());
             }
             let config = IphoneConfig::on_phone(port, pairing_plist.as_bytes()).map_err(|_| ())?;
+            let Some(restore) = restore else {
+                let installed = DeveloperImage::is_installed(config, &token).map_err(|_| ())?;
+                return Ok(json!({"installed":installed}));
+            };
             let Some((image, xml)) =
                 DeveloperImage::prepare(config, &restore, &token).map_err(|_| ())?
             else {

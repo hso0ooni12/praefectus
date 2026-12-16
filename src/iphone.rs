@@ -378,6 +378,23 @@ pub struct DeveloperImage {
 }
 
 impl DeveloperImage {
+    /// Check before acquiring assets. A failed probe is not evidence of a missing image.
+    pub fn is_installed(
+        config: IphoneConfig,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, ProtocolError> {
+        let runtime = Runtime::new().map_err(|_| service_error())?;
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            runtime.block_on(bounded(cancellation, i64::MAX, async {
+                let mut tunnel = open_tunnel(config, |_| {}).await?;
+                idevice::cryptexd::installed_ddi(&mut tunnel.adapter, &mut tunnel.rsd)
+                    .await
+                    .map(|image| image.is_some())
+                    .map_err(|_| service_error())
+            }))
+        })
+    }
+
     /// Returns None if installed. Otherwise send the private XML request only to Apple over HTTPS.
     pub fn prepare(
         config: IphoneConfig,

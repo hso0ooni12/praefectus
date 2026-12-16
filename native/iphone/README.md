@@ -22,6 +22,8 @@ Withdraw the advertisement and call `cancel_pairing` with that identifier on dis
 
 ### Prepare a developer image before capture
 
+To check whether assets are needed, call `prepare_image` without `restore` after `praefectus_iphone_begin`. This only checks the paired device. Acquire assets only on an explicit `installed: false`, never on an error. Preparation checks again before requesting a ticket.
+
 With no active session, ask the owner to select a compatible, unpacked Xcode `iOS_DDI/Restore` folder and approve sending device identifiers to Apple. Call `praefectus_iphone_begin`, then `prepare_image` with `port`, `pairing_plist` and the absolute `restore` path. This uses the authenticated tunnel without opening screen capture. If `installed` is true, skip installation.
 
 Otherwise send the hex-decoded `request` as XML to `https://gs.apple.com/TSS/controller?action=2` over HTTPS without redirects. Pass the returned Apple ticket as hex to `install_image` with the same `identifier`. Never log these values. The attempt is single-use. Always call `disconnect` when finished, including on cancellation. If the result is uncertain, check service availability before another attempt. The framework does not distribute Apple images. Physical installation remains experimental.
