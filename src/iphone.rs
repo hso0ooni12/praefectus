@@ -268,6 +268,7 @@ struct Device {
     jpeg_unavailable: bool,
     input: Option<IndigoInput>,
     held_touch: Option<HidContact>,
+    held_keyboard: Option<HidKeyboard>,
     broken: bool,
     _pairing: RemotePairingClient<RpPairingSocket<tokio::net::TcpStream>>,
 }
@@ -509,6 +510,7 @@ impl IphoneExecutor {
                     jpeg_unavailable: false,
                     input: None,
                     held_touch: None,
+                    held_keyboard: None,
                     broken: false,
                     _pairing: pairing,
                 })
@@ -565,6 +567,7 @@ impl IphoneExecutor {
             let result = bounded(cancellation, deadline, operation(&mut device)).await;
             // The operation may have been dropped mid-contact or mid-chord.
             HidContact::finish(&mut device.held_touch).await;
+            HidKeyboard::finish(&mut device.held_keyboard).await;
             IndigoInput::finish(&mut device.input, result.is_ok()).await;
             result
         });
@@ -1479,6 +1482,34 @@ struct HidContact {
 }
 
 impl HidContact {
+    async fn drag(
+        self,
+        slot: &mut Option<Self>,
+        end: (u16, u16),
+        cancellation: &CancellationToken,
+        deadline: i64,
+    ) -> Result<(), ProtocolError> {
+        let (start_x, start_y) = (self.x, self.y);
+        let contact = slot.insert(self);
+        for i in 0..=20 {
+            check_protocol_boundary(cancellation, deadline)?;
+            let t = i as f64 / 20.0;
+            contact.x = (start_x as f64 + (end.0 as f64 - start_x as f64) * t).round() as u16;
+            contact.y = (start_y as f64 + (end.1 as f64 - start_y as f64) * t).round() as u16;
+            contact
+                .client
+                .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, contact.x, contact.y, None)
+                .await
+                .map_err(|_| service_error())?;
+            if i < 20 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        contact.release().await?;
+        *slot = None;
+        Ok(())
+    }
+
     async fn hold(self, slot: &mut Option<Self>, duration: Duration) -> Result<(), ProtocolError> {
         // Keep the wire outside the cancellable future until lift succeeds.
         let contact = slot.insert(self);
@@ -1723,17 +1754,25 @@ async fn perform(
                 },
                 _ => return Err(stale()),
             };
-            touch
-                .drag(x, y, end_x, end_y, 20, 10)
-                .await
-                .map_err(|_| service_error())
+            HidContact {
+                client: touch,
+                x,
+                y,
+            }
+            .drag(
+                &mut device.held_touch,
+                (end_x, end_y),
+                cancellation,
+                deadline,
+            )
+            .await
         }
         Action::Press { key, .. } => {
             let code = match key.as_str() {
                 "backspace" => 0x2a,
                 _ => 0x29,
             };
-            keyboard(device, &[code]).await
+            keyboard(device, &[code], cancellation, deadline).await
         }
         Action::TypeText { text, .. } if direct_text(action) => {
             let input = device.input.as_mut().ok_or_else(service_error)?;
@@ -1773,7 +1812,7 @@ async fn perform(
                 .await
                 .map_err(|_| service_error())?;
             check_protocol_boundary(cancellation, deadline)?;
-            keyboard(device, &[0xe3, 0x19]).await?;
+            keyboard(device, &[0xe3, 0x19], cancellation, deadline).await?;
             if matches!(
                 action,
                 Action::TypeText {
@@ -1782,7 +1821,7 @@ async fn perform(
                 }
             ) {
                 check_protocol_boundary(cancellation, deadline)?;
-                keyboard(device, &[0x28]).await?;
+                keyboard(device, &[0x28], cancellation, deadline).await?;
             }
             Ok(())
         }
@@ -1798,37 +1837,58 @@ fn hid_point(point: &NativePoint, display: &DisplayGeometry) -> (u16, u16) {
     (axis(point.x, display.width), axis(point.y, display.height))
 }
 
-async fn keyboard(device: &mut Device, usages: &[u16]) -> Result<(), ProtocolError> {
+struct HidKeyboard {
+    client: UniversalHidServiceClient<Wire>,
+    service: MainKeyboardService,
+}
+
+impl HidKeyboard {
+    async fn finish(slot: &mut Option<Self>) {
+        if let Some(mut keyboard) = slot.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), keyboard.release()).await;
+        }
+    }
+
+    async fn release(&mut self) -> Result<(), ProtocolError> {
+        // The dependency resets first and attempts removal even if reset fails.
+        self.client
+            .remove_main_keyboard(&mut self.service)
+            .await
+            .map_err(|_| service_error())
+    }
+}
+
+async fn keyboard(
+    device: &mut Device,
+    usages: &[u16],
+    cancellation: &CancellationToken,
+    deadline: i64,
+) -> Result<(), ProtocolError> {
     let mut client: UniversalHidServiceClient<Wire> = device
         .rsd
         .connect(&mut device.adapter)
         .await
         .map_err(|_| service_error())?;
-    let mut service: MainKeyboardService = client
+    check_protocol_boundary(cancellation, deadline)?;
+    let service = client
         .create_main_keyboard()
         .await
         .map_err(|_| service_error())?;
-    let result = async {
-        let usages = usages
-            .iter()
-            .map(|code| KeyboardUsage::new(*code))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| service_error())?;
-        client
-            .set_main_keyboard_usages(&mut service, usages)
-            .await
-            .map_err(|_| service_error())?;
-        client
-            .reset_main_keyboard(&mut service)
-            .await
-            .map_err(|_| service_error())
-    }
-    .await;
-    let cleanup = client
-        .remove_main_keyboard(&mut service)
+    let keyboard = device.held_keyboard.insert(HidKeyboard { client, service });
+    check_protocol_boundary(cancellation, deadline)?;
+    let usages = usages
+        .iter()
+        .map(|code| KeyboardUsage::new(*code))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| service_error())?;
+    keyboard
+        .client
+        .set_main_keyboard_usages(&mut keyboard.service, usages)
         .await
-        .map_err(|_| service_error());
-    result.and(cleanup)
+        .map_err(|_| service_error())?;
+    keyboard.release().await?;
+    device.held_keyboard = None;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1897,6 +1957,201 @@ mod tests {
             .await
             .unwrap();
         (IndigoInput::new(IndigoHidClient::new(xpc)), rx)
+    }
+
+    async fn keyboard_peer(mut peer: tokio::io::DuplexStream) -> Vec<String> {
+        use idevice::xpc::{XPCMessage, XPCObject};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut magic = [0; 24];
+        peer.read_exact(&mut magic).await.unwrap();
+        let mut surface = None;
+        let mut events = Vec::new();
+        loop {
+            let mut header = [0; 9];
+            if peer.read_exact(&mut header).await.is_err() {
+                break;
+            }
+            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let mut bytes = vec![0; length];
+            peer.read_exact(&mut bytes).await.unwrap();
+            if header[3] == 8 {
+                // HTTP/2 WINDOW_UPDATE
+                continue;
+            }
+            assert_eq!(header[3], 0); // HTTP/2 DATA
+            let message = XPCMessage::decode(&bytes).unwrap().message.unwrap();
+            let payload = message.as_dictionary().unwrap()["payload"]
+                .as_dictionary()
+                .unwrap();
+            let operation = payload.keys().next().unwrap().clone();
+            let response = match operation.as_str() {
+                "createService" => {
+                    let created = payload["createService"].as_dictionary().unwrap()["_0"].clone();
+                    let id = created.as_dictionary().unwrap()["_ServiceID"].clone();
+                    surface = Some(created);
+                    Some(idevice::xpc!({ "serviceID": id }))
+                }
+                "connectedServices" => Some(idevice::xpc!({
+                    "connectedServices": XPCObject::Array(surface.iter().cloned().collect())
+                })),
+                "removeService" => {
+                    surface = None;
+                    None
+                }
+                "send" | "resetGestureState" => None,
+                _ => panic!("unexpected synthetic HID operation"),
+            };
+            events.push(operation);
+            if let Some(response) = response {
+                let bytes = XPCMessage::new(None, Some(response), Some(1))
+                    .encode(1)
+                    .unwrap();
+                let mut header = vec![0, 0, 0, 0, 0, 0, 0, 0, 3];
+                header[..3].copy_from_slice(&u32::to_be_bytes(bytes.len() as u32)[1..]);
+                peer.write_all(&header).await.unwrap();
+                peer.write_all(&bytes).await.unwrap();
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn keyboard_cleanup_resets_and_removes_after_cancellation_deadline_error_or_completion() {
+        Runtime::new().unwrap().block_on(async {
+            for mode in ["cancel", "deadline", "error", "complete"] {
+                let (tx, peer) = tokio::io::duplex(65536);
+                let mock = tokio::spawn(keyboard_peer(peer));
+                let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+                    .await
+                    .unwrap();
+                let mut client = UniversalHidServiceClient::new(xpc);
+                let service = client.create_main_keyboard().await.unwrap();
+                let mut held = Some(HidKeyboard { client, service });
+                let token = CancellationToken::default();
+                let deadline = if mode == "deadline" {
+                    now_ms() + 25
+                } else {
+                    i64::MAX
+                };
+                let result = bounded(&token, deadline, async {
+                    let keyboard = held.as_mut().unwrap();
+                    keyboard
+                        .client
+                        .set_main_keyboard_usages(
+                            &mut keyboard.service,
+                            [
+                                KeyboardUsage::new(0xe3).unwrap(),
+                                KeyboardUsage::new(0x19).unwrap(),
+                            ],
+                        )
+                        .await
+                        .map_err(|_| service_error())?;
+                    match mode {
+                        "cancel" => token.cancel(),
+                        "error" => return Err(service_error()),
+                        "complete" => {
+                            keyboard.release().await?;
+                            held = None;
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                    std::future::pending().await
+                })
+                .await;
+                match mode {
+                    "cancel" => assert!(matches!(result, Err(ProtocolError::ObservationCancelled))),
+                    "deadline" => assert!(matches!(result, Err(ProtocolError::ObservationExpired))),
+                    "error" => assert!(matches!(result, Err(ProtocolError::Executor(_)))),
+                    _ => {
+                        result.unwrap();
+                        assert!(held.is_none());
+                    }
+                }
+                HidKeyboard::finish(&mut held).await;
+                assert!(held.is_none());
+                assert_eq!(
+                    mock.await.unwrap(),
+                    [
+                        "createService",
+                        "connectedServices",
+                        "send",
+                        "resetGestureState",
+                        "removeService",
+                        "connectedServices"
+                    ]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn drag_cleanup_balances_contact_after_cancellation_deadline_error_or_completion() {
+        use tokio::io::AsyncReadExt;
+        Runtime::new().unwrap().block_on(async {
+            for mode in ["cancel", "deadline", "error", "complete"] {
+                let (tx, mut peer) = tokio::io::duplex(65536);
+                let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+                    .await
+                    .unwrap();
+                let touch = HidContact {
+                    client: UniversalHidServiceClient::new(xpc),
+                    x: 75,
+                    y: 450,
+                };
+                let mut held = None;
+                let token = CancellationToken::default();
+                let deadline = if mode == "deadline" {
+                    now_ms() + 25
+                } else {
+                    i64::MAX
+                };
+                let result = bounded(&token, deadline, async {
+                    tokio::try_join!(touch.drag(&mut held, (275, 650), &token, deadline), async {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        if mode == "cancel" {
+                            token.cancel();
+                        }
+                        if mode == "error" {
+                            return Err(service_error());
+                        }
+                        Ok(())
+                    })?;
+                    Ok(())
+                })
+                .await;
+                match mode {
+                    "cancel" => assert!(matches!(result, Err(ProtocolError::ObservationCancelled))),
+                    "deadline" => assert!(matches!(result, Err(ProtocolError::ObservationExpired))),
+                    "error" => assert!(matches!(result, Err(ProtocolError::Executor(_)))),
+                    _ => {
+                        result.unwrap();
+                        assert!(held.is_none());
+                    }
+                }
+                HidContact::finish(&mut held).await;
+                let mut bytes = Vec::new();
+                peer.read_to_end(&mut bytes).await.unwrap();
+                let reports: Vec<_> = bytes.windows(8).filter(|w| w[..3] == [9, 1, 5]).collect();
+                let states: Vec<_> = reports.iter().map(|w| w[3]).collect();
+                assert_eq!(states.last(), Some(&TOUCHSCREEN_STATE_RELEASE));
+                assert!(
+                    states[..states.len() - 1]
+                        .iter()
+                        .all(|state| *state == TOUCHSCREEN_STATE_CONTACT)
+                );
+                assert_eq!(
+                    &reports[reports.len() - 1][4..],
+                    &reports[reports.len() - 2][4..]
+                );
+                if mode == "complete" {
+                    assert_eq!(states.len(), 22);
+                    assert_eq!(&reports.last().unwrap()[4..], &[19, 1, 138, 2]);
+                } else {
+                    assert!(states.len() >= 2 && states.len() < 22);
+                }
+            }
+        });
     }
 
     #[test]
