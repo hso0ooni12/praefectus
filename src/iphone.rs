@@ -419,9 +419,7 @@ impl IphoneExecutor {
         let result = self.0.runtime.block_on(async {
             let result = bounded(cancellation, deadline, operation(&mut device)).await;
             // The operation may have been dropped mid-chord. Keep the adapter alive for key-up.
-            if let Some(input) = device.input.take() {
-                input.finish().await;
-            }
+            IndigoInput::finish(&mut device.input, result.is_ok()).await;
             result
         });
         if matches!(
@@ -456,6 +454,7 @@ impl IphoneExecutor {
             if device.display != display {
                 device.last = None;
                 device.media = None;
+                device.input = None;
                 device.display = display;
             }
             let (png, coordinates) = capture(device).await?;
@@ -566,6 +565,13 @@ async fn capture(device: &mut Device) -> Result<(Vec<u8>, CoordinateObservation)
     if let Some(route) = &device.display {
         let geometry = &mut screen.coordinates.display_geometry_hash;
         *geometry = hash_serializable(&(&*geometry, route))?;
+    }
+    if device
+        .last
+        .as_ref()
+        .is_some_and(|last| last.display_geometry_hash != screen.coordinates.display_geometry_hash)
+    {
+        device.input = None;
     }
     Ok((screen.png, screen.coordinates))
 }
@@ -916,11 +922,17 @@ impl Executor for IphoneExecutor {
                 .is_none_or(|media| media.video.is_finished())
             {
                 started = true;
-                device.media = None;
+                if device.media.take().is_some() {
+                    device.input = None;
+                }
                 // No input has been sent yet. Some phones still route HID without
                 // a display stream. Keep the final capture and fence in perform.
                 match Media::start(device).await {
-                    Ok(media) => device.media = Some(media),
+                    Ok(media) => {
+                        // Starting video rematches the input devices.
+                        device.input = None;
+                        device.media = Some(media);
+                    }
                     Err(_)
                         if is_home(action) || dynamic_input(action, device.allow_dynamic_input) =>
                     {
@@ -1138,8 +1150,13 @@ impl IndigoInput {
         }
     }
 
-    async fn finish(mut self) {
-        let _ = tokio::time::timeout(Duration::from_millis(500), self.release()).await;
+    async fn finish(slot: &mut Option<Self>, success: bool) {
+        if success && slot.as_ref().is_none_or(|input| input.held.is_empty()) {
+            return;
+        }
+        if let Some(mut input) = slot.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), input.release()).await;
+        }
     }
 
     async fn send(&mut self, key: IndigoKey, state: ButtonState) -> Result<(), ProtocolError> {
@@ -1208,25 +1225,20 @@ async fn perform(
                 .map_err(|_| service_error())?,
         )
     };
-    let keys: Option<IndigoHidClient<Wire>> = if indigo_only || direct_text(action) {
-        Some(
-            device
-                .rsd
-                .connect(&mut device.adapter)
-                .await
-                .map_err(|_| service_error())?,
-        )
-    } else {
-        None
-    };
+    if (indigo_only || direct_text(action)) && device.input.is_none() {
+        let client = device
+            .rsd
+            .connect(&mut device.adapter)
+            .await
+            .map_err(|_| service_error())?;
+        device.input = Some(IndigoInput::new(client));
+    }
     let record = device.last.clone().ok_or_else(stale)?;
     let (_, live) = capture(device).await?;
     let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
     let Some(mut touch) = touch else {
         check_protocol_boundary(cancellation, deadline)?;
-        let input = device
-            .input
-            .insert(IndigoInput::new(keys.ok_or_else(service_error)?));
+        let input = device.input.as_mut().ok_or_else(service_error)?;
         *started = true;
         if let Some(display) = tap_display {
             input
@@ -1236,7 +1248,11 @@ async fn perform(
                     y: point.y,
                 })
                 .await?;
-        } else if address_shortcut(action) {
+            // Match Universal HID's 50 ms contact with no post-release delay.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            return input.release().await;
+        }
+        if address_shortcut(action) {
             input.press(IndigoKey::Keyboard(0xe3)).await?;
             check_protocol_boundary(cancellation, deadline)?;
             input.press(IndigoKey::Keyboard(0x0f)).await?;
@@ -1285,9 +1301,7 @@ async fn perform(
             keyboard(device, &[code]).await
         }
         Action::TypeText { text, .. } if direct_text(action) => {
-            let input = device
-                .input
-                .insert(IndigoInput::new(keys.ok_or_else(service_error)?));
+            let input = device.input.as_mut().ok_or_else(service_error)?;
             for c in text.bytes() {
                 check_protocol_boundary(cancellation, deadline)?;
                 let usage = match c {
@@ -1442,18 +1456,46 @@ mod tests {
         assert_eq!(catalog, [("visible".into(), "Example".into())].into());
     }
 
+    async fn indigo_wire() -> (IndigoInput, tokio::io::DuplexStream) {
+        let (tx, rx) = tokio::io::duplex(8192);
+        let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+            .await
+            .unwrap();
+        (IndigoInput::new(IndigoHidClient::new(xpc)), rx)
+    }
+
+    #[test]
+    fn successful_indigo_actions_share_a_wire_until_an_error() {
+        use tokio::io::AsyncReadExt;
+
+        Runtime::new().unwrap().block_on(async {
+            let (input, mut peer) = indigo_wire().await;
+            let mut slot = Some(input);
+            let (mut expected, mut reference) = indigo_wire().await;
+            for key in [IndigoKey::Home, IndigoKey::Keyboard(0x28)] {
+                let input = slot.as_mut().unwrap();
+                input.press(key).await.unwrap();
+                input.release().await.unwrap();
+                IndigoInput::finish(&mut slot, true).await;
+                assert!(slot.is_some());
+                expected.send(key, ButtonState::Down).await.unwrap();
+                expected.send(key, ButtonState::Up).await.unwrap();
+            }
+            IndigoInput::finish(&mut slot, false).await;
+            assert!(slot.is_none());
+            drop(expected);
+            let mut actual = Vec::new();
+            let mut events = Vec::new();
+            peer.read_to_end(&mut actual).await.unwrap();
+            reference.read_to_end(&mut events).await.unwrap();
+            assert!(actual == events);
+        });
+    }
+
     #[test]
     fn cancelled_indigo_input_releases_home_and_shift_chords_before_disconnect() {
         use IndigoKey::{Contact, Home, Keyboard};
         use tokio::io::AsyncReadExt;
-
-        async fn wire() -> (IndigoInput, tokio::io::DuplexStream) {
-            let (tx, rx) = tokio::io::duplex(8192);
-            let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
-                .await
-                .unwrap();
-            (IndigoInput::new(IndigoHidClient::new(xpc)), rx)
-        }
 
         Runtime::new().unwrap().block_on(async {
             for chord in [
@@ -1466,7 +1508,7 @@ mod tests {
                 &[Keyboard(0xe1)],
                 &[Keyboard(0xe1), Keyboard(4)],
             ] {
-                let (mut input, mut peer) = wire().await;
+                let (mut input, mut peer) = indigo_wire().await;
                 let token = CancellationToken::default();
                 let result: Result<(), _> = bounded(&token, i64::MAX, async {
                     for &key in chord {
@@ -1477,11 +1519,13 @@ mod tests {
                 })
                 .await;
                 assert!(matches!(result, Err(ProtocolError::ObservationCancelled)));
-                input.finish().await;
+                let mut slot = Some(input);
+                IndigoInput::finish(&mut slot, result.is_ok()).await;
+                assert!(slot.is_none());
                 let mut actual = Vec::new();
                 peer.read_to_end(&mut actual).await.unwrap();
 
-                let (mut expected, mut peer) = wire().await;
+                let (mut expected, mut peer) = indigo_wire().await;
                 for &key in chord {
                     expected.send(key, ButtonState::Down).await.unwrap();
                 }
