@@ -9275,6 +9275,7 @@ mod tests {
                 key.verifying_key(),
             )])?;
             let directory = tempfile::tempdir()?;
+            restrict_directory(directory.path())?;
             let engine = Engine::new(
                 Probe {
                     backend,
