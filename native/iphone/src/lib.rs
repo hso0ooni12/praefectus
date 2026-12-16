@@ -209,6 +209,8 @@ fn call(command: Command) -> Result<Value, ()> {
                 .ok_or(())?;
             match attempt.poll() {
                 Ok(None) => Ok(json!({})),
+                Ok(Some(PairingUpdate::Connected)) => Ok(json!({"connected":true})),
+                Ok(Some(PairingUpdate::HandshakeAccepted)) => Ok(json!({"handshake":true})),
                 Ok(Some(PairingUpdate::Code(pin))) => Ok(json!({"pin":pin})),
                 Ok(Some(PairingUpdate::Paired(bytes))) => {
                     *slot = None;

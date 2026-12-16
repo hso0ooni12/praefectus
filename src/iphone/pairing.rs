@@ -8,6 +8,8 @@ use crate::iphone_transport::{PairableHostInfo, accept_pairing};
 
 /// Private, one-shot messages. Never persist the code or log either payload.
 pub enum PairingUpdate {
+    Connected,
+    HandshakeAccepted,
     Code(String),
     Paired(Vec<u8>),
 }
@@ -48,14 +50,30 @@ impl IphonePairing {
             let attempt = async move {
                 let stream = loop {
                     let (stream, peer) = listener.accept().await.ok()?;
-                    if same_device(stream.local_addr().ok()?.ip(), peer.ip()) {
+                    // A reachability probe can connect and close without starting setup.
+                    if same_device(stream.local_addr().ok()?.ip(), peer.ip())
+                        && matches!(
+                            tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut [0]))
+                                .await,
+                            Ok(Ok(1))
+                        )
+                    {
                         break stream;
                     }
                 };
                 drop(listener);
-                accept_pairing(stream, info, &mut record, |pin| {
-                    let _ = tx.send(PairingUpdate::Code(pin));
-                })
+                tx.send(PairingUpdate::Connected).ok()?;
+                accept_pairing(
+                    stream,
+                    info,
+                    &mut record,
+                    || {
+                        let _ = tx.send(PairingUpdate::HandshakeAccepted);
+                    },
+                    |pin| {
+                        let _ = tx.send(PairingUpdate::Code(pin));
+                    },
+                )
                 .await
                 .ok()?;
                 record.peer_identity.as_ref()?;
@@ -92,6 +110,32 @@ mod tests {
         assert!(same_device(local, local));
         assert!(!same_device(local, IpAddr::from([192, 0, 2, 6])));
         assert!(!same_device(local, IpAddr::from(Ipv4Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn empty_probe_does_not_consume_the_pairing_attempt() {
+        use std::io::{Read, Write};
+        let pairing = IphonePairing::start().unwrap();
+        let addr = (Ipv4Addr::LOCALHOST, pairing.port);
+        drop(std::net::TcpStream::connect(addr).unwrap());
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let hello = br#"{"originatedBy":"host","sequenceNumber":0,"message":{"plain":{"_0":{"request":{"_0":{"handshake":{"_0":{"hostOptions":{"attemptPairVerify":false}}}}}}}}}"#;
+        client.write_all(b"RPPairing").unwrap();
+        client
+            .write_all(&(hello.len() as u16).to_be_bytes())
+            .unwrap();
+        client.write_all(hello).unwrap();
+        let mut magic = [0; 9];
+        client.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, b"RPPairing");
+        assert!(matches!(pairing.poll(), Ok(Some(PairingUpdate::Connected))));
+        assert!(matches!(
+            pairing.updates.recv_timeout(Duration::from_secs(2)),
+            Ok(PairingUpdate::HandshakeAccepted)
+        ));
     }
 
     #[test]

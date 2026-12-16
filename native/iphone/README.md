@@ -16,7 +16,7 @@ Use `live_video: true` with dynamic input to allow a recent, same-size JPEG from
 
 ### Experimental pairing on iOS 27
 
-With the host disconnected, call `start_pairing` only at the owner's request. Publish the returned `identifier`, `port` and `txt` as a local-only `_remotepairing-pairable-host._tcp` service. The listener rejects connections from other devices. Poll `poll_pairing` with the same `identifier` until it returns a `pin` for the owner to enter in Developer Mode settings, then continue polling for `record` (hex-encoded XML). Store the record in device-only Keychain. Never log either response.
+With the host disconnected, call `start_pairing` only at the owner's request. Publish the returned `identifier`, `port` and `txt` as a temporary `_remotepairing-pairable-host._tcp` Bonjour service. Inform the owner if the name will be visible on the local network. The listener rejects connections from other devices. Poll `poll_pairing` with the same `identifier`. `connected` and `handshake` indicate progress, not trust. Show the `pin` for the owner to enter in Developer Mode settings, then continue polling for `record` (hex-encoded XML). Store the record in device-only Keychain. Never log either payload.
 
 Withdraw the advertisement and call `cancel_pairing` with that identifier on dismissal, lock or expiration. Each attempt expires after 90 seconds. No automatic fallback runs on failed verification. Pairing does not install a developer image. After connection, `displays` returns integrated display routes when advertised or an empty list otherwise. Neither flow has been verified on physical iOS 27 hardware.
 

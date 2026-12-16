@@ -132,8 +132,9 @@ async fn receive_setup(socket: &mut Socket, state: u8) -> Result<Vec<TLV8Entry>,
     let setup = &event["pairingData"]["_0"];
     if event.get("pairingRejectedWithError").is_some()
         || setup["kind"] != "setupManualPairing"
-        || !setup["startNewSession"].is_boolean()
-        || (state != 1 && setup["startNewSession"] == true)
+        || setup
+            .get("startNewSession")
+            .is_some_and(|reset| !reset.is_boolean() || (state != 1 && reset == true))
     {
         return Err(rejected());
     }
@@ -175,6 +176,7 @@ pub(crate) async fn accept_pairing(
     stream: TcpStream,
     info: PairableHostInfo,
     record: &mut RpPairingFile,
+    handshake_accepted: impl FnOnce() + Send,
     show_pin: impl FnOnce(String) + Send,
 ) -> Result<(), IdeviceError> {
     if record.peer_identity.is_some()
@@ -186,6 +188,7 @@ pub(crate) async fn accept_pairing(
     }
     let mut socket = Socket::new_device(stream);
     handshake(&mut socket, &info).await?;
+    handshake_accepted();
     let m1 = receive_setup(&mut socket, 1).await?;
     if tlv::collect_component_data(&m1, T::Method) != [0] {
         return Err(rejected());
@@ -363,13 +366,14 @@ mod tests {
                     continue;
                 }
                 result.unwrap();
-                send_setup(
-                    &mut client,
-                    1,
-                    &[entry(T::Method, [0]), entry(T::State, [1])],
-                )
-                .await
-                .unwrap();
+                let mut setup = json!({"kind":"setupManualPairing", "data":"AAEABgEB"});
+                if hello.get("wireProtocolVersion").is_none() {
+                    setup["startNewSession"] = json!(false);
+                }
+                client
+                    .send_plain(json!({"event":{"_0":{"pairingData":{"_0":setup}}}}), 1)
+                    .await
+                    .unwrap();
                 let m1 = receive_setup(&mut host, 1).await.unwrap();
                 assert_eq!(tlv::collect_component_data(&m1, T::Method), [0]);
             }
@@ -388,9 +392,15 @@ mod tests {
         let txt = info.mdns_txt_records(&record.identifier);
         let (tx, rx) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let result = accept_pairing(host, info, &mut record, |pin| {
-                assert!(tx.send(pin).is_ok());
-            })
+            let result = accept_pairing(
+                host,
+                info,
+                &mut record,
+                || {},
+                |pin| {
+                    assert!(tx.send(pin).is_ok());
+                },
+            )
             .await;
             (result, record)
         });
