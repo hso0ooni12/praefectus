@@ -6,7 +6,7 @@ Start with the simulator to check the UI. If you only need a screenshot over USB
 
 ## Embed the host in another iPhone app
 
-Build `praefectus-iphone-host` as a static library and import [Bridge.h](Bridge.h). The host owns pairing, signing and the private working directory. Call `praefectus_iphone_begin` before connecting, poll `praefectus_iphone_stage` for connection progress and call `praefectus_iphone_cancel` to interrupt the session. Drain outstanding calls before beginning another session.
+Use [bindings.sh](bindings.sh) to build the Rust archive and generate the `PraefectusHost` Swift module with eqswift. Import `PraefectusHost` and pass JSON as `Data` to `phoneCall(input:)` off the main thread. The host owns pairing, signing and the private working directory. Call `phoneBegin()` before connecting, poll `phoneStage()` for connection progress and call `phoneCancel()` to interrupt the session. Drain outstanding calls before beginning another session.
 
 `discover` returns service information and bundle IDs. `launch_catalog` returns an `applications` map of visible bundle IDs to display names, which may be empty if discovery times out. Pass `display: [uniqueId, displayId]` to `observe` to select a display. Omit it for the default display. Only a trusted host can opt into `allow_dynamic_input: true` at connection time. It permits Home, taps, one-step scrolling and text input across pixel changes on the same display. Use `scroll` to move the viewport by a quarter of the screen. A `drag` to a specific endpoint still requires matching pixels. A moved control or changed focus can redirect input. The reference app leaves this off.
 
@@ -28,9 +28,9 @@ Withdraw the advertisement and call `cancel_pairing` with that identifier on dis
 
 ### Prepare a developer image before capture
 
-To check whether assets are needed, call `prepare_image` without `restore` after `praefectus_iphone_begin`. This only checks the paired device. Acquire assets only on an explicit `installed: false`, never on an error. Preparation checks again before requesting a ticket.
+To check whether assets are needed, call `prepare_image` without `restore` after `phoneBegin()`. This only checks the paired device. Acquire assets only on an explicit `installed: false`, never on an error. Preparation checks again before requesting a ticket.
 
-With no active session, ask the owner to select a compatible, unpacked Xcode `iOS_DDI/Restore` folder and approve sending device identifiers to Apple. Call `praefectus_iphone_begin`, then `prepare_image` with `port`, `pairing_plist` and the absolute `restore` path. This uses the authenticated tunnel without opening screen capture. If `installed` is true, skip installation.
+With no active session, ask the owner to select a compatible, unpacked Xcode `iOS_DDI/Restore` folder and approve sending device identifiers to Apple. Call `phoneBegin()`, then `prepare_image` with `port`, `pairing_plist` and the absolute `restore` path. This uses the authenticated tunnel without opening screen capture. If `installed` is true, skip installation.
 
 Otherwise send the hex-decoded `request` as XML to `https://gs.apple.com/TSS/controller?action=2` over HTTPS without redirects. Pass the returned Apple ticket as hex to `install_image` with the same `identifier`. Never log these values. The attempt is single-use. Always call `disconnect` when finished, including on cancellation. If the result is uncertain, check service availability before another attempt. The framework does not distribute Apple images. Physical installation remains experimental.
 
@@ -39,6 +39,7 @@ Otherwise send the hex-decoded `request` as XML to `https://gs.apple.com/TSS/con
 Use a repository checkout on an Apple Silicon Mac with full Xcode, an installed iPhone simulator running iOS 18 or later, and rustup. Run all commands from the repository root. The [build script](build.sh) adds the Rust target, builds the Rust library, and builds an unsigned Debug app. It does not install or upload the app.
 
 ```sh
+cargo install cargo-eqswift --locked --version 0.2.0
 bash native/iphone/build.sh aarch64-apple-ios-sim
 xcrun simctl list devices available
 ```

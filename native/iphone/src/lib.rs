@@ -1,5 +1,5 @@
 //! Reference phone host bridge. The Swift host owns approval and the signing key.
-use std::ffi::{CStr, CString, c_char};
+eqswift::setup!();
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -349,20 +349,13 @@ fn call(command: Command) -> Result<Value, ()> {
     }
 }
 
-/// # Safety
-/// `input` must be a valid, NUL-terminated UTF-8 string for this call's duration.
-/// Free the returned allocation exactly once with `praefectus_iphone_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn praefectus_iphone_call(input: *const c_char) -> *mut c_char {
+#[eqswift::export]
+pub fn phone_call(input: Vec<u8>) -> Vec<u8> {
     let result = std::panic::catch_unwind(|| {
-        if input.is_null() {
+        if input.len() > 256 * 1024 {
             return Err(());
         }
-        let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
-        if bytes.len() > 256 * 1024 {
-            return Err(());
-        }
-        let command = serde_json::from_slice(bytes).map_err(|_| ())?;
+        let command = serde_json::from_slice(&input).map_err(|_| ())?;
         // Both tunnel setup and screen capture overflow the iOS dispatch worker's stack.
         std::thread::Builder::new()
             .stack_size(4 * 1024 * 1024)
@@ -377,21 +370,19 @@ pub unsafe extern "C" fn praefectus_iphone_call(input: *const c_char) -> *mut c_
             json!({"ok":false,"error":"iPhone operation unavailable; reconnect after transport failure"})
         }
     };
-    CString::new(envelope.to_string())
-        .expect("JSON contains no NUL bytes")
-        .into_raw()
+    envelope.to_string().into_bytes()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn praefectus_iphone_cancel() {
+#[eqswift::export]
+pub fn phone_cancel() {
     if let Ok(token) = CANCELLATION.get_or_init(Mutex::default).lock() {
         token.cancel();
     }
 }
 
 /// Start a new host operation only after the previous operation has returned.
-#[unsafe(no_mangle)]
-pub extern "C" fn praefectus_iphone_begin() {
+#[eqswift::export]
+pub fn phone_begin() {
     STAGE.store(0, Ordering::Relaxed);
     if let Ok(mut token) = CANCELLATION.get_or_init(Mutex::default).lock() {
         *token = CancellationToken::default();
@@ -399,23 +390,27 @@ pub extern "C" fn praefectus_iphone_begin() {
 }
 
 /// Progress only; polling must not wait on the host lock held during connect.
-#[unsafe(no_mangle)]
-pub extern "C" fn praefectus_iphone_stage() -> u8 {
+#[eqswift::export]
+pub fn phone_stage() -> u8 {
     STAGE.load(Ordering::Relaxed)
-}
-
-/// # Safety
-/// `output` must be a live pointer returned by `praefectus_iphone_call`, or NULL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn praefectus_iphone_free(output: *mut c_char) {
-    if !output.is_null() {
-        drop(unsafe { CString::from_raw(output) });
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_cancels_in_flight_work_without_reviving_it_on_restart() {
+        phone_begin();
+        let token = CANCELLATION.get().unwrap().lock().unwrap().clone();
+        assert!(!token.is_cancelled());
+        phone_cancel();
+        assert!(token.is_cancelled());
+        phone_begin();
+        assert!(token.is_cancelled());
+        assert!(!CANCELLATION.get().unwrap().lock().unwrap().is_cancelled());
+        assert_eq!(phone_stage(), 0);
+    }
 
     #[test]
     fn pairing_cancellation_only_applies_to_the_originating_attempt() {
@@ -540,12 +535,9 @@ mod tests {
         assert!(serde_json::from_value::<Command>(command.clone()).is_ok());
         command["public_key"] = json!("attacker");
         assert!(serde_json::from_value::<Command>(command).is_err());
-        let output = unsafe { praefectus_iphone_call(std::ptr::null()) };
-        let value: Value =
-            serde_json::from_slice(unsafe { CStr::from_ptr(output) }.to_bytes()).unwrap();
-        assert_eq!(value["ok"], false);
-        unsafe {
-            praefectus_iphone_free(output);
+        for input in [vec![], vec![0; 256 * 1024 + 1], b"{}\0".to_vec()] {
+            let value: Value = serde_json::from_slice(&phone_call(input)).unwrap();
+            assert_eq!(value["ok"], false);
         }
     }
 }
