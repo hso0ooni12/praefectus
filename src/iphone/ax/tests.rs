@@ -1,0 +1,114 @@
+use super::*;
+
+fn push(change: impl FnOnce(&mut [Value])) -> Vec<u8> {
+    let mut table = plist!(array ["$null",
+        {"$class": uid(2), "associatedRequestType": 11, "resultData": uid(3)},
+        {"$classname": "AXPTranslatorResponse"},
+        {"NS.keys": [uid(4)], "NS.objects": [uid(5)]}, "treeDump",
+        {"NS.objects": [uid(6), uid(7), uid(8)]},
+        {"$class": uid(2), "associatedRequestType": 4, "resultData": uid(9)},
+        {"$class": uid(2), "associatedRequestType": 5, "associatedTranslationObject": uid(9), "resultData": uid(12)},
+        {"$class": uid(2), "associatedRequestType": 5, "associatedTranslationObject": uid(10), "resultData": uid(15)},
+        {"$class": uid(11), "pid": 42, "objectID": 1, "isApplicationElement": true},
+        {"$class": uid(11), "pid": 42, "objectID": 2},
+        {"$classname": "AXPTranslationObject"},
+        {"NS.keys": [21, 8], "NS.objects": [uid(13), uid(14)]},
+        {"NS.rectval": "{{0, 0}, {400, 800}}"},
+        {"NS.objects": [uid(10), uid(9)]},
+        {"NS.keys": [21, 33, 61, 27, 77, 53], "NS.objects": [uid(16), uid(17), uid(18), uid(19), uid(20), uid(21)]},
+        {"NS.rectval": "{{80, 390}, {40, 20}}"}, "Go", 9, true, 1, "not a label"
+    ]);
+    change(&mut table);
+    let arg = scalar(Value::Data(archive(table).unwrap())).unwrap();
+    invoke(9, "processDataFromRemoteDevice:", &arg).unwrap()
+}
+
+#[tokio::test]
+async fn subscription_handles_version_fragmented_push_and_invalid_update() {
+    let (client, peer) = tokio::io::duplex(16384);
+    let mut peer: Wire = Box::new(peer);
+    let (tx, mut rx) = watch::channel(None);
+    let task = tokio::spawn(listen(Box::new(client), tx));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert_eq!(receive(&mut peer).await.unwrap().id, 1);
+        let mut ask = invoke(4, "hostAPIVersion", &[]).unwrap();
+        ask[28] = 1;
+        send(&mut peer, &ask).await.unwrap();
+        assert_eq!(receive(&mut peer).await.unwrap().id, 2);
+        let response = receive(&mut peer).await.unwrap();
+        assert_eq!((response.id, response.kind), (4, 3));
+        send(
+            &mut peer,
+            &message([2, 1, 0, 0], 3, &[], &scalar(7.into()).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receive(&mut peer).await.unwrap().id, 3);
+        rx.borrow_and_update();
+        let mut packet = push(|_| {});
+        packet[10] = 2;
+        packet[28] = 1;
+        send(&mut peer, &packet[..32]).await.unwrap();
+        packet[8] = 1;
+        send(&mut peer, &packet).await.unwrap();
+        assert_eq!(receive(&mut peer).await.unwrap().kind, 0);
+        rx.changed().await.unwrap();
+        {
+            let snapshot = rx.borrow();
+            let items = &snapshot.as_ref().unwrap().1;
+            assert_eq!(items.len(), 1);
+            assert_eq!((items[0].x, items[0].y), (0.25, 0.5));
+            assert_eq!(items[0].label, "Go");
+            assert_eq!(items[0].role, "button");
+        }
+        send(
+            &mut peer,
+            &push(|a| a[13] = plist!({"NS.rectval": "{{0,0},{0,0}}"})),
+        )
+        .await
+        .unwrap();
+        rx.changed().await.unwrap();
+        assert!(rx.borrow().is_none());
+        drop(rx);
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn omits_secure_disabled_remote_unlabelled_and_offscreen_targets() {
+    for (index, value) in [
+        (5, plist!({"NS.objects": []})),
+        (13, plist!({"NS.rectval": "{{1,0},{400,800}}"})),
+        (16, plist!({"NS.rectval": "{{NaN,0},{40,20}}"})),
+        (18, 50.into()),
+        (19, false.into()),
+        (20, (1_u64 << 34).into()),
+        (17, "".into()),
+        (16, plist!({"NS.rectval": "{{380,390},{40,20}}"})),
+        (10, plist!({"$class": uid(11), "pid": 43, "objectID": 2})),
+    ] {
+        let packet = push(|a| a[index] = value);
+        let len = u32::from_le_bytes(packet[36..40].try_into().unwrap()) as usize;
+        assert!(
+            tree::decode(&packet[48..48 + len]).is_none(),
+            "index {index}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_frame_is_rejected_before_reading_body() {
+    let (client, mut peer) = tokio::io::duplex(64);
+    let mut client: Wire = Box::new(client);
+    let mut packet = message([1, 0, 0, 0], 2, &[], &[]);
+    packet[12..16].copy_from_slice(&((MAX_FRAME + 1) as u32).to_le_bytes());
+    peer.write_all(&packet[..32]).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), receive(&mut client))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

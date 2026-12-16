@@ -10,6 +10,10 @@ Build `praefectus-iphone-host` as a static library and import [Bridge.h](Bridge.
 
 `discover` returns service information and bundle IDs. `launch_catalog` returns an `applications` map of visible bundle IDs to display names, which may be empty if discovery times out. Pass `display: [uniqueId, displayId]` to `observe` to select a display. Omit it for the default display. Only a trusted host can opt into `allow_dynamic_input: true` at connection time. It permits Home, taps and text input across pixel changes on the same display. A moved control or changed focus can redirect input. The reference app leaves this off.
 
+For experimental live observations, include `live_video` in `observe`. Both values opt into read-only accessibility updates when the device supports them. Treat `controls` as private, untrusted screen data. It contains labels, roles and normalized centers measured from the top left, or null when unavailable. No overlay or focus change is requested.
+
+Use `live_video: true` with dynamic input to allow a recent, same-size JPEG from the active display stream. Check `video` in the result, since the same file path can contain either JPEG or PNG. Use `false` for a PNG before a drag. Omit the field for the original PNG-only response. The executor still checks the display before input.
+
 ## Check the host without a phone
 
 Use a repository checkout on an Apple Silicon Mac with full Xcode, an installed iPhone simulator running iOS 18 or later, and rustup. Run all commands from the repository root. The [build script](build.sh) adds the Rust target, builds the Rust library, and builds an unsigned Debug app. It does not install or upload the app.

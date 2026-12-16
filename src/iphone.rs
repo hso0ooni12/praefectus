@@ -29,8 +29,11 @@ use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod ax;
 #[cfg(all(unix, not(target_os = "ios")))]
 mod usb;
+#[cfg(any(target_os = "ios", test))]
+mod video;
 #[cfg(all(unix, not(target_os = "ios")))]
 pub use usb::observe_iphone_over_usb;
 
@@ -236,9 +239,13 @@ impl IphoneScreen {
     }
 }
 
+type Controls = tokio::sync::watch::Receiver<Option<(std::time::Instant, Vec<ax::Control>)>>;
+
 struct Device {
     adapter: AdapterHandle,
     rsd: RsdHandshake,
+    controls: Option<Controls>,
+    changed_at: std::time::Instant,
     capture: ScreenCaptureServiceClient<Wire>,
     display: Option<(String, i64)>,
     allow_dynamic_input: bool,
@@ -247,6 +254,27 @@ struct Device {
     input: Option<IndigoInput>,
     broken: bool,
     _pairing: RemotePairingClient<RpPairingSocket<tokio::net::TcpStream>>,
+}
+
+impl Device {
+    fn preview(&self) -> Option<(Vec<u8>, CoordinateObservation)> {
+        #[cfg(target_os = "ios")]
+        if let (Some(media), Some(record)) = (&self.media, &self.last)
+            && !media.video.is_finished()
+            && let Some(panel) = record.displays.first()
+            && let Some(jpeg) =
+                media
+                    .frames
+                    .jpeg(self.changed_at, panel.width as u32, panel.height as u32)
+        {
+            let mut coordinates = record.clone();
+            coordinates.snapshot_id = format!("iphone-{}", Uuid::new_v4());
+            coordinates.snapshot_content_hash = hash_bytes(&jpeg);
+            coordinates.observed_at_ms = now_ms();
+            return Some((jpeg, coordinates));
+        }
+        None
+    }
 }
 
 struct Inner {
@@ -358,6 +386,8 @@ impl IphoneExecutor {
                 Ok(Device {
                     adapter,
                     rsd,
+                    controls: None,
+                    changed_at: std::time::Instant::now(),
                     capture,
                     display: None,
                     allow_dynamic_input: config.allow_dynamic_input,
@@ -450,16 +480,95 @@ impl IphoneExecutor {
         cancellation: &CancellationToken,
         deadline: i64,
     ) -> Result<IphoneScreen, ProtocolError> {
+        self.observe_frame(display, false, false, cancellation, deadline)
+            .map(|(screen, _)| screen)
+    }
+
+    /// Opt-in perception for a live host. Bytes may be JPEG; a strict drag needs a PNG observation.
+    /// Controls are private screen data, never part of a receipt or the operation ledger.
+    pub fn observe_live(
+        &self,
+        display: Option<(String, i64)>,
+        allow_video: bool,
+        cancellation: &CancellationToken,
+        deadline: i64,
+    ) -> Result<(Vec<u8>, CoordinateObservation, serde_json::Value), ProtocolError> {
+        let (screen, controls) =
+            self.observe_frame(display, true, allow_video, cancellation, deadline)?;
+        Ok((screen.png, screen.coordinates, controls))
+    }
+
+    fn observe_frame(
+        &self,
+        display: Option<(String, i64)>,
+        live: bool,
+        allow_video: bool,
+        cancellation: &CancellationToken,
+        deadline: i64,
+    ) -> Result<(IphoneScreen, serde_json::Value), ProtocolError> {
         self.run(cancellation, deadline, async |device| {
             if device.display != display {
                 device.last = None;
                 device.media = None;
                 device.input = None;
+                device.changed_at = std::time::Instant::now();
                 device.display = display;
             }
-            let (png, coordinates) = capture(device).await?;
+            if live && device.controls.is_none() {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                device.controls = Some(rx);
+                if let Some(service) = device
+                    .rsd
+                    .services
+                    .get("com.apple.accessibility.axAuditDaemon.remoteAXService")
+                {
+                    let port = service.port;
+                    let mut adapter = device.adapter.clone();
+                    tokio::spawn(async move {
+                        if let Ok(Ok(stream)) =
+                            tokio::time::timeout(Duration::from_secs(2), adapter.connect(port))
+                                .await
+                        {
+                            ax::listen(Box::new(stream), tx).await;
+                        }
+                    });
+                }
+            }
+            let preview = if allow_video && device.allow_dynamic_input {
+                #[cfg(target_os = "ios")]
+                if device.media.is_some() && device.changed_at.elapsed() < Duration::from_millis(80)
+                {
+                    tokio::time::sleep_until(
+                        (device.changed_at + Duration::from_millis(80)).into(),
+                    )
+                    .await;
+                }
+                device.preview()
+            } else {
+                None
+            };
+            let (png, coordinates) = match preview {
+                Some(frame) => frame,
+                None => capture(device).await?,
+            };
             device.last = Some(coordinates.clone());
-            Ok(IphoneScreen { png, coordinates })
+            let controls = device
+                .controls
+                .as_ref()
+                .filter(|rx| live && rx.has_changed().is_ok())
+                .and_then(|rx| {
+                    let current = rx.borrow();
+                    let (at, controls) = current.as_ref()?;
+                    let panel = coordinates.displays.first()?;
+                    let aspect = panel.width as f64 / panel.height as f64;
+                    (*at > device.changed_at
+                        && at.elapsed() < Duration::from_millis(700)
+                        && (controls.first()?.aspect / aspect - 1.0).abs() < 0.01)
+                        .then(|| serde_json::to_value(controls).ok())
+                        .flatten()
+                })
+                .unwrap_or_default();
+            Ok((IphoneScreen { png, coordinates }, controls))
         })
     }
 
@@ -885,6 +994,7 @@ impl Executor for IphoneExecutor {
                     .and_then(|d| d.get("processToken"))
                     .and_then(plist::Value::as_dictionary)
                     .ok_or_else(service_error)?;
+                device.changed_at = std::time::Instant::now();
                 return Ok(());
             }
             if let (Action::Application { name, .. }, ResolvedTarget::None) = (action, target) {
@@ -898,6 +1008,7 @@ impl Executor for IphoneExecutor {
                 app.launch_application(name, &[], false, false, None, None, None)
                     .await
                     .map_err(|_| service_error())?;
+                device.changed_at = std::time::Instant::now();
                 return Ok(());
             }
             let ResolvedTarget::IphoneCoordinates(target) = target else {
@@ -942,7 +1053,10 @@ impl Executor for IphoneExecutor {
                 }
             }
             check_protocol_boundary(cancellation, deadline)?;
-            perform(device, action, target, cancellation, deadline, &mut started).await
+            let result =
+                perform(device, action, target, cancellation, deadline, &mut started).await;
+            device.changed_at = std::time::Instant::now();
+            result
         });
         match result {
             Ok(()) => Ok(DispatchReceipt {
@@ -1050,6 +1164,8 @@ fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), Protocol
 struct Media {
     audio: JoinHandle<()>,
     video: JoinHandle<()>,
+    #[cfg(target_os = "ios")]
+    frames: video::Frames,
     _client: DisplayServiceClient<Wire>,
 }
 
@@ -1110,17 +1226,33 @@ impl Media {
             .await
             .map_err(|_| service_error())?;
         // HID accepts writes even if the display stream hasn't started routing input.
-        tokio::time::timeout(Duration::from_secs(3), video.recv())
+        let first = tokio::time::timeout(Duration::from_secs(3), video.recv())
             .await
             .map_err(|_| service_error())?
             .map_err(|_| service_error())?;
-        // backboardd rematches the input devices after display streaming starts.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        Ok(Self {
+        #[cfg(target_os = "ios")]
+        let frames = video::Frames::default();
+        #[cfg(target_os = "ios")]
+        let reader = frames.clone();
+        #[cfg(target_os = "ios")]
+        let decode = device.controls.is_some() && device.allow_dynamic_input;
+        let media = Self {
             audio: tokio::spawn(async move { while audio.recv().await.is_ok() {} }),
-            video: tokio::spawn(async move { while video.recv().await.is_ok() {} }),
+            video: tokio::spawn(async move {
+                #[cfg(target_os = "ios")]
+                if decode {
+                    return reader.receive(&video, first).await;
+                }
+                drop(first);
+                while video.recv().await.is_ok() {}
+            }),
+            #[cfg(target_os = "ios")]
+            frames,
             _client: client,
-        })
+        };
+        // Drain the first keyframe while backboardd rematches input devices.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(media)
     }
 }
 impl Drop for Media {

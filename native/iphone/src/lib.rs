@@ -41,6 +41,7 @@ enum Command {
     Disconnect,
     Observe {
         display: Option<(String, i64)>,
+        live_video: Option<bool>,
     },
     Discover,
     LaunchCatalog,
@@ -174,11 +175,28 @@ fn call(command: Command) -> Result<Value, ()> {
                 return Err(());
             }
             match command {
-                Command::Observe { display } => {
-                    let screen = host
-                        .executor
-                        .observe_display(display, &token, now() + 15_000)
-                        .map_err(|_| ())?;
+                Command::Observe {
+                    display,
+                    live_video,
+                } => {
+                    let (bytes, mut result) = if let Some(video) = live_video {
+                        let (bytes, coordinates, controls) = host
+                            .executor
+                            .observe_live(display, video, &token, now() + 15_000)
+                            .map_err(|_| ())?;
+                        let mut result = serde_json::to_value(coordinates).map_err(|_| ())?;
+                        result["controls"] = controls;
+                        (bytes, result)
+                    } else {
+                        let screen = host
+                            .executor
+                            .observe_display(display, &token, now() + 15_000)
+                            .map_err(|_| ())?;
+                        (
+                            screen.png().to_vec(),
+                            serde_json::to_value(screen.coordinates()).map_err(|_| ())?,
+                        )
+                    };
                     let mut options = std::fs::OpenOptions::new();
                     options.write(true).create(true).truncate(true);
                     #[cfg(unix)]
@@ -188,8 +206,11 @@ fn call(command: Command) -> Result<Value, ()> {
                     }
                     // The directory is app-private and not a model parameter.
                     let mut file = options.open(&host.screenshot).map_err(|_| ())?;
-                    file.write_all(screen.png()).map_err(|_| ())?;
-                    serde_json::to_value(screen.coordinates()).map_err(|_| ())
+                    file.write_all(&bytes).map_err(|_| ())?;
+                    if live_video.is_some() {
+                        result["video"] = json!(bytes.starts_with(&[0xff, 0xd8]));
+                    }
+                    Ok(result)
                 }
                 Command::Discover => Ok(json!({ "session": host.executor.session(),
                     "capabilities": host.executor.capabilities().map_err(|_| ())?,
@@ -297,7 +318,10 @@ mod tests {
         ));
         assert!(matches!(
             serde_json::from_str(r#"{"command":"observe"}"#),
-            Ok(Command::Observe { display: None })
+            Ok(Command::Observe {
+                display: None,
+                live_video: None
+            })
         ));
         assert!(matches!(
             serde_json::from_str(r#"{"command":"launch_catalog"}"#),
