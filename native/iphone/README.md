@@ -20,6 +20,12 @@ With the host disconnected, call `start_pairing` only at the owner's request. Pu
 
 Withdraw the advertisement and call `cancel_pairing` with that identifier on dismissal, lock or expiration. Each attempt expires after 90 seconds. No automatic fallback runs on failed verification. Pairing does not install a developer image. After connection, `displays` returns integrated display routes when advertised or an empty list otherwise. Neither flow has been verified on physical iOS 27 hardware.
 
+### Prepare a developer image before capture
+
+With no active session, ask the owner to select a compatible, unpacked Xcode `iOS_DDI/Restore` folder and approve sending device identifiers to Apple. Call `praefectus_iphone_begin`, then `prepare_image` with `port`, `pairing_plist` and the absolute `restore` path. This uses the authenticated tunnel without opening screen capture. If `installed` is true, skip installation.
+
+Otherwise send the hex-decoded `request` as XML to `https://gs.apple.com/TSS/controller?action=2` over HTTPS without redirects. Pass the returned Apple ticket as hex to `install_image` with the same `identifier`. Never log these values. The attempt is single-use. Always call `disconnect` when finished, including on cancellation. If the result is uncertain, check service availability before another attempt. The framework does not distribute Apple images. Physical installation remains experimental.
+
 ## Check the host without a phone
 
 Use a repository checkout on an Apple Silicon Mac with full Xcode, an installed iPhone simulator running iOS 18 or later, and rustup. Run all commands from the repository root. The [build script](build.sh) adds the Rust target, builds the Rust library, and builds an unsigned Debug app. It does not install or upload the app.

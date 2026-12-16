@@ -30,6 +30,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod ax;
+mod ddi;
 mod displays;
 mod pairing;
 pub use pairing::{IphonePairing, PairingUpdate};
@@ -310,6 +311,125 @@ fn stale() -> ProtocolError {
     ProtocolError::StaleTarget("iPhone observation changed or expired".into())
 }
 
+struct DeveloperTunnel {
+    adapter: AdapterHandle,
+    rsd: RsdHandshake,
+    pairing: RemotePairingClient<RpPairingSocket<tokio::net::TcpStream>>,
+}
+
+async fn open_tunnel(
+    config: IphoneConfig,
+    mut progress: impl FnMut(IphoneConnectionStage),
+) -> Result<DeveloperTunnel, ProtocolError> {
+    progress(IphoneConnectionStage::ConnectingTcp);
+    let stream = tokio::net::TcpStream::connect(config.endpoint)
+        .await
+        .map_err(|_| service_error())?;
+    let mut pairing = RemotePairingClient::new(RpPairingSocket::new(stream), "praefectus");
+    let mut record = config.pairing;
+    progress(IphoneConnectionStage::Handshake);
+    pairing.handshake(true).await.map_err(|_| service_error())?;
+    progress(IphoneConnectionStage::VerifyingPairing);
+    pairing
+        .validate_pairing(&mut record)
+        .await
+        .map_err(|_| service_error())?;
+    progress(IphoneConnectionStage::OpeningTunnel);
+    let port = pairing
+        .create_tcp_listener()
+        .await
+        .map_err(|_| service_error())?;
+    let stream = tokio::net::TcpStream::connect(SocketAddr::new(config.endpoint.ip(), port))
+        .await
+        .map_err(|_| service_error())?;
+    let tunnel = connect_tls_psk_tunnel_native(stream, pairing.encryption_key())
+        .await
+        .map_err(|_| service_error())?;
+    let info = tunnel.info.clone();
+    let mut adapter = Adapter::new(
+        Box::new(tunnel.into_inner()),
+        info.client_address.parse().map_err(|_| service_error())?,
+        info.server_address.parse().map_err(|_| service_error())?,
+    )
+    .to_async_handle();
+    progress(IphoneConnectionStage::ServiceDiscovery);
+    let stream = adapter
+        .connect(info.server_rsd_port)
+        .await
+        .map_err(|_| service_error())?;
+    let rsd = RsdHandshake::new(stream)
+        .await
+        .map_err(|_| service_error())?;
+    if rsd.services.len() > 512 {
+        return Err(service_error());
+    }
+    Ok(DeveloperTunnel {
+        adapter,
+        rsd,
+        pairing,
+    })
+}
+
+/// A single owner-requested installation, bound to the authenticated tunnel and nonce.
+pub struct DeveloperImage {
+    tunnel: DeveloperTunnel,
+    assets: idevice::cryptexd::Cryptex1Assets,
+    runtime: Runtime,
+}
+
+impl DeveloperImage {
+    /// Returns None if installed. Otherwise send the private XML request only to Apple over HTTPS.
+    pub fn prepare(
+        config: IphoneConfig,
+        restore: &std::path::Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(Self, Vec<u8>)>, ProtocolError> {
+        let runtime = Runtime::new().map_err(|_| service_error())?;
+        let (tunnel, pending) = tracing::subscriber::with_default(
+            tracing::subscriber::NoSubscriber::default(),
+            || {
+                runtime.block_on(bounded(cancellation, i64::MAX, async {
+                    let mut tunnel = open_tunnel(config, |_| {}).await?;
+                    let pending =
+                        ddi::prepare(&mut tunnel.adapter, &mut tunnel.rsd, restore).await?;
+                    Ok((tunnel, pending))
+                }))
+            },
+        )?;
+        Ok(pending.map(|(assets, xml)| {
+            (
+                Self {
+                    tunnel,
+                    assets,
+                    runtime,
+                },
+                xml,
+            )
+        }))
+    }
+
+    /// Consume the attempt even on timeout. Check installed state before any further installation.
+    pub fn install(
+        mut self,
+        ticket: Vec<u8>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), ProtocolError> {
+        check_protocol_boundary(cancellation, i64::MAX)?;
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            self.runtime.block_on(bounded(
+                cancellation,
+                i64::MAX,
+                ddi::install(
+                    &mut self.tunnel.adapter,
+                    &mut self.tunnel.rsd,
+                    self.assets,
+                    ticket,
+                ),
+            ))
+        })
+    }
+}
+
 impl IphoneExecutor {
     /// Call synchronous methods from a blocking host queue, not a Tokio worker.
     /// Setup only verifies existing pairing: it never silently pairs a new host.
@@ -331,56 +451,15 @@ impl IphoneExecutor {
         cancellation: &CancellationToken,
         mut progress: impl FnMut(IphoneConnectionStage),
     ) -> Result<Self, ProtocolError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| service_error())?;
+        let runtime = Runtime::new().map_err(|_| service_error())?;
+        let allow_dynamic_input = config.allow_dynamic_input;
         let device = runtime.block_on(async {
             bounded(cancellation, i64::MAX, async {
-                progress(IphoneConnectionStage::ConnectingTcp);
-                let stream = tokio::net::TcpStream::connect(config.endpoint)
-                    .await
-                    .map_err(|_| service_error())?;
-                let mut pairing =
-                    RemotePairingClient::new(RpPairingSocket::new(stream), "praefectus");
-                let mut record = config.pairing;
-                progress(IphoneConnectionStage::Handshake);
-                pairing.handshake(true).await.map_err(|_| service_error())?;
-                progress(IphoneConnectionStage::VerifyingPairing);
-                pairing
-                    .validate_pairing(&mut record)
-                    .await
-                    .map_err(|_| service_error())?;
-                progress(IphoneConnectionStage::OpeningTunnel);
-                let port = pairing
-                    .create_tcp_listener()
-                    .await
-                    .map_err(|_| service_error())?;
-                let stream =
-                    tokio::net::TcpStream::connect(SocketAddr::new(config.endpoint.ip(), port))
-                        .await
-                        .map_err(|_| service_error())?;
-                let tunnel = connect_tls_psk_tunnel_native(stream, pairing.encryption_key())
-                    .await
-                    .map_err(|_| service_error())?;
-                let info = tunnel.info.clone();
-                let mut adapter = Adapter::new(
-                    Box::new(tunnel.into_inner()),
-                    info.client_address.parse().map_err(|_| service_error())?,
-                    info.server_address.parse().map_err(|_| service_error())?,
-                )
-                .to_async_handle();
-                progress(IphoneConnectionStage::ServiceDiscovery);
-                let stream = adapter
-                    .connect(info.server_rsd_port)
-                    .await
-                    .map_err(|_| service_error())?;
-                let mut rsd = RsdHandshake::new(stream)
-                    .await
-                    .map_err(|_| service_error())?;
-                if rsd.services.len() > 512 {
-                    return Err(service_error());
-                }
+                let DeveloperTunnel {
+                    mut adapter,
+                    mut rsd,
+                    pairing,
+                } = open_tunnel(config, &mut progress).await?;
                 progress(IphoneConnectionStage::OpeningCapture);
                 let capture = rsd
                     .connect(&mut adapter)
@@ -393,7 +472,7 @@ impl IphoneExecutor {
                     changed_at: std::time::Instant::now(),
                     capture,
                     display: None,
-                    allow_dynamic_input: config.allow_dynamic_input,
+                    allow_dynamic_input,
                     last: None,
                     media: None,
                     input: None,

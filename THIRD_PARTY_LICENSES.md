@@ -203,6 +203,7 @@ Generated from `cargo metadata --locked --all-features --format-version 1` on 20
 - `wasm-bindgen-shared` 0.2.126 — MIT OR Apache-2.0
 - `wasmtimer` 0.4.5 — MIT
 - `web-time` 1.1.0 — MIT OR Apache-2.0
+- `webpki-roots` 1.0.12 — CDLA-Permissive-2.0
 - `windows` 0.62.2 — MIT OR Apache-2.0
 - `windows-collections` 0.3.2 — MIT OR Apache-2.0
 - `windows-core` 0.62.2 — MIT OR Apache-2.0

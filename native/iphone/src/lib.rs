@@ -7,7 +7,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::VerifyingKey;
-use praefectus::iphone::{IphoneConfig, IphoneExecutor, IphonePairing, PairingUpdate};
+use praefectus::iphone::{
+    DeveloperImage, IphoneConfig, IphoneExecutor, IphonePairing, PairingUpdate,
+};
 use praefectus::{
     Action, ActionRequest, AuthorityGrant, CancellationToken, Ed25519AuthorityVerifier, Engine,
     Executor, InteractionMode, PROTOCOL_VERSION, SafetyClass, SignedAuthority, TargetRef,
@@ -25,12 +27,22 @@ struct Host {
 }
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
 static PAIRING: Mutex<Option<IphonePairing>> = Mutex::new(None);
+static IMAGE: Mutex<Option<(Uuid, DeveloperImage)>> = Mutex::new(None);
 static CANCELLATION: OnceLock<Mutex<CancellationToken>> = OnceLock::new();
 static STAGE: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    PrepareImage {
+        port: u16,
+        pairing_plist: String,
+        restore: PathBuf,
+    },
+    InstallImage {
+        identifier: String,
+        ticket: String,
+    },
     StartPairing,
     PollPairing {
         identifier: String,
@@ -125,9 +137,47 @@ fn call(command: Command) -> Result<Value, ()> {
         .map_err(|_| ())?
         .clone();
     match command {
+        Command::PrepareImage {
+            port,
+            pairing_plist,
+            restore,
+        } => {
+            let mut slot = IMAGE.lock().map_err(|_| ())?;
+            if host.is_some()
+                || slot.is_some()
+                || token.is_cancelled()
+                || !restore.is_absolute()
+                || PAIRING.lock().map_err(|_| ())?.is_some()
+            {
+                return Err(());
+            }
+            let config = IphoneConfig::on_phone(port, pairing_plist.as_bytes()).map_err(|_| ())?;
+            let Some((image, xml)) =
+                DeveloperImage::prepare(config, &restore, &token).map_err(|_| ())?
+            else {
+                return Ok(json!({"installed":true}));
+            };
+            let identifier = Uuid::new_v4();
+            *slot = Some((identifier, image));
+            Ok(json!({"identifier":identifier.to_string(),"request":hex::encode(xml)}))
+        }
+        Command::InstallImage { identifier, ticket } => {
+            let id = Uuid::parse_str(&identifier).map_err(|_| ())?;
+            let (_, image) = IMAGE
+                .lock()
+                .map_err(|_| ())?
+                .take_if(|(pending, _)| *pending == id)
+                .ok_or(())?;
+            let ticket = hex::decode(ticket).map_err(|_| ())?;
+            if ticket.is_empty() || ticket.len() > 65536 {
+                return Err(());
+            }
+            image.install(ticket, &token).map_err(|_| ())?;
+            Ok(json!({"installed":true}))
+        }
         Command::StartPairing => {
             let mut slot = PAIRING.lock().map_err(|_| ())?;
-            if host.is_some() || slot.is_some() {
+            if host.is_some() || slot.is_some() || IMAGE.lock().map_err(|_| ())?.is_some() {
                 return Err(());
             }
             let pairing = IphonePairing::start().map_err(|_| ())?;
@@ -174,6 +224,7 @@ fn call(command: Command) -> Result<Value, ()> {
             allow_dynamic_input,
         } => {
             // A reconnect discards all old observations and the previous session.
+            *IMAGE.lock().map_err(|_| ())? = None;
             *PAIRING.lock().map_err(|_| ())? = None;
             *host = None;
             if !directory.is_absolute() || !directory.is_dir() {
@@ -216,6 +267,7 @@ fn call(command: Command) -> Result<Value, ()> {
             Ok(session)
         }
         Command::Disconnect => {
+            *IMAGE.lock().map_err(|_| ())? = None;
             *host = None;
             STAGE.store(0, Ordering::Relaxed);
             Ok(json!({}))
