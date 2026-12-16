@@ -410,6 +410,9 @@ pub fn phone_stage() -> u8 {
 mod tests {
     use super::*;
 
+    // Serialize tests that inspect or mutate process-global operation state.
+    static OPERATION_STATE: Mutex<()> = Mutex::new(());
+
     fn pairing_fixture() -> String {
         use praefectus::iphone_transport::{PeerIdentity, RpPairingFile};
         let mut record = RpPairingFile::generate("config-test");
@@ -439,6 +442,7 @@ mod tests {
 
     #[test]
     fn pairing_validation_accepts_fixture_without_host_or_device_effects() {
+        let _state = OPERATION_STATE.lock().unwrap();
         // Holding every operation lock proves validation cannot enter any host/device path.
         let host = HOST.lock().unwrap();
         let pairing = PAIRING.lock().unwrap();
@@ -502,6 +506,7 @@ mod tests {
 
     #[test]
     fn stop_cancels_in_flight_work_without_reviving_it_on_restart() {
+        let _state = OPERATION_STATE.lock().unwrap();
         phone_begin();
         let token = CANCELLATION.get().unwrap().lock().unwrap().clone();
         assert!(!token.is_cancelled());
@@ -515,6 +520,7 @@ mod tests {
 
     #[test]
     fn pairing_cancellation_only_applies_to_the_originating_attempt() {
+        let _state = OPERATION_STATE.lock().unwrap();
         let first = call(Command::StartPairing).unwrap();
         let identifier = first["identifier"].as_str().unwrap().to_owned();
         assert!(call(Command::StartPairing).is_err());
