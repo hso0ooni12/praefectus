@@ -10,7 +10,7 @@ Use [bindings.sh](bindings.sh) to build the Rust archive and generate the `Praef
 
 `discover` returns service information and bundle IDs. `launch_catalog` returns an `applications` map of visible bundle IDs to display names, which may be empty if discovery times out. Pass `display: [uniqueId, displayId]` to `observe` to select a display. Omit it for the default display. Only a trusted host can opt into `allow_dynamic_input: true` at connection time. It permits Home, taps, one-step scrolling and text input across pixel changes on the same display. Use `scroll` to move the viewport by a quarter of the screen. A `drag` to a specific endpoint still requires matching pixels. A moved control or changed focus can redirect input. The reference app leaves this off.
 
-To request a context menu, pass `{"kind":"click","button":"right","count":1,"allow_coordinate_fallback":false}` as the action in `prepare`. Execute the signed request unchanged. The executor holds the observed point for about 700 ms and lifts without moving. Long presses follow the same display and pixel checks as taps, including opt-in dynamic input. Without a stream on a secondary display, the executor targets that display through Indigo. Observe again to check whether a menu opened. Never replay an `outcome_unknown` request.
+To request a context menu, pass `{"kind":"click","button":"right","count":1,"allow_coordinate_fallback":false}` as the action in `prepare`. Execute the signed request unchanged. The executor holds the observed point for about 700 ms and lifts without moving. Long presses follow the same display and pixel checks as taps, including opt-in dynamic input. Without a stream on a secondary display, the executor targets that display through Indigo only when dynamic input is enabled. Observe again to check whether a menu opened. Never replay an `outcome_unknown` request.
 
 For experimental live observations, include `live_video` in `observe`. Both values opt into read-only accessibility updates when the device supports them. Treat `controls` as private, untrusted screen data. It contains labels, roles and normalized centers measured from the top left, or null when unavailable. No overlay or focus change is requested.
 
@@ -84,7 +84,7 @@ Use only a phone you own or have permission to test. Before installing, check th
 
 ### Build and install the app
 
-1. On the Mac, build the unsigned device app:
+1. On the Mac, install the pinned `cargo-eqswift` version with `--locked` as shown in [Check the host without a phone](#check-the-host-without-a-phone), then build the unsigned device app:
 
 	```sh
 	bash native/iphone/build.sh aarch64-apple-ios
