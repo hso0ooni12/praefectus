@@ -82,8 +82,13 @@ async fn receive(socket: &mut Socket, sequence: usize) -> Result<Value, IdeviceE
 async fn handshake(socket: &mut Socket, info: &PairableHostInfo) -> Result<(), IdeviceError> {
     let request = receive(socket, 0).await?;
     let hello = &request["request"]["_0"]["handshake"]["_0"];
-    if hello["hostOptions"]["attemptPairVerify"] != false
-        || !matches!(hello["wireProtocolVersion"].as_u64(), Some(17..=255))
+    if !hello.is_object()
+        || hello.get("hostOptions").is_some_and(|options| {
+            !options.is_object() || options.get("attemptPairVerify").is_some_and(|v| v != false)
+        })
+        || hello
+            .get("wireProtocolVersion")
+            .is_some_and(|v| !matches!(v.as_u64(), Some(17..=255)))
     {
         return Err(rejected());
     }
@@ -127,7 +132,8 @@ async fn receive_setup(socket: &mut Socket, state: u8) -> Result<Vec<TLV8Entry>,
     let setup = &event["pairingData"]["_0"];
     if event.get("pairingRejectedWithError").is_some()
         || setup["kind"] != "setupManualPairing"
-        || setup["startNewSession"] != (state == 1)
+        || !setup["startNewSession"].is_boolean()
+        || (state != 1 && setup["startNewSession"] == true)
     {
         return Err(rejected());
     }
@@ -328,6 +334,46 @@ mod tests {
         ] {
             assert!(decode(&tlv::serialize_tlv8(&fields)).is_err());
         }
+    }
+
+    #[test]
+    fn manual_controller_can_request_a_pin_without_a_version_or_session_reset() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for (hello, allowed) in [
+                (json!({"hostOptions":{"attemptPairVerify":false}}), true),
+                (json!({"hostOptions":{},"wireProtocolVersion":26}), true),
+                (json!({"hostOptions":{"attemptPairVerify":true}}), false),
+                (json!({"hostOptions":{},"wireProtocolVersion":null}), false),
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut client = Socket::new(
+                    TcpStream::connect(listener.local_addr().unwrap())
+                        .await
+                        .unwrap(),
+                );
+                let mut host = Socket::new_device(listener.accept().await.unwrap().0);
+                let info = PairableHostInfo::generate("test".into(), "Mac17,7".into());
+                client
+                    .send_plain(json!({"request":{"_0":{"handshake":{"_0":hello}}}}), 0)
+                    .await
+                    .unwrap();
+                let result = handshake(&mut host, &info).await;
+                if !allowed {
+                    assert!(result.is_err());
+                    continue;
+                }
+                result.unwrap();
+                send_setup(
+                    &mut client,
+                    1,
+                    &[entry(T::Method, [0]), entry(T::State, [1])],
+                )
+                .await
+                .unwrap();
+                let m1 = receive_setup(&mut host, 1).await.unwrap();
+                assert_eq!(tlv::collect_component_data(&m1, T::Method), [0]);
+            }
+        });
     }
 
     async fn exchange(case: Case) {

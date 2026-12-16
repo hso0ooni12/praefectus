@@ -40,7 +40,8 @@ impl IphonePairing {
         let port = listener.local_addr().map_err(|_| service_error())?.port();
         let mut record = RpPairingFile::generate(&uuid::Uuid::new_v4().to_string());
         let identifier = record.identifier.clone();
-        let info = PairableHostInfo::generate("Praefectus".into(), "Mac17,7".into());
+        let name = format!("Praefectus {}", identifier[..4].to_ascii_uppercase());
+        let info = PairableHostInfo::generate(name, "Mac17,7".into());
         let txt = info.mdns_txt_records(&identifier);
         let (tx, updates) = mpsc::channel();
         runtime.spawn(async move {
@@ -100,6 +101,10 @@ mod tests {
         let addr = (Ipv4Addr::LOCALHOST, pairing.port);
         assert!(pairing.poll().unwrap().is_none());
         assert!(pairing.txt.contains(&("identifier".into(), id.clone())));
+        assert!(pairing.txt.contains(&(
+            "name".into(),
+            format!("Praefectus {}", id[..4].to_ascii_uppercase())
+        )));
         let _pending = std::net::TcpStream::connect(addr).unwrap();
         drop(pairing);
         assert!(std::net::TcpStream::connect(addr).is_err());
