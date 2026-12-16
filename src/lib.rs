@@ -4575,21 +4575,25 @@ impl<E: Executor> Engine<E> {
             );
         }
 
-        // CoreDevice launches address a bundle directly, not a screen snapshot.
+        // CoreDevice launches address a bundle directly. Coordinate dispatch
+        // independently checks a fresh frame immediately before input.
         let skip_capture = capabilities.is_iphone()
             && request.interaction_mode == InteractionMode::Interactive
-            && matches!(request.target, TargetRef::None)
             && matches!(request.verification, VerificationPolicy::None)
             && matches!(
-                request.action,
-                Action::Application {
-                    operation: ApplicationOperation::Launch,
-                    ..
-                } | Action::Open {
-                    app: Some(_),
-                    no_focus: false,
-                    ..
-                }
+                (&request.target, &request.action),
+                (TargetRef::Coordinates { .. }, _)
+                    | (
+                        TargetRef::None,
+                        Action::Application {
+                            operation: ApplicationOperation::Launch,
+                            ..
+                        } | Action::Open {
+                            app: Some(_),
+                            no_focus: false,
+                            ..
+                        }
+                    )
             );
         let observe = || {
             if skip_capture {
@@ -9178,7 +9182,7 @@ mod tests {
 
         impl Executor for Probe {
             fn capabilities(&self) -> Result<Capabilities, ProtocolError> {
-                let mut actions = vec!["application", "hotkey"];
+                let mut actions = vec!["application", "hotkey", "click"];
                 if self.backend == PHONE {
                     actions.push("open");
                 }
@@ -9245,12 +9249,22 @@ mod tests {
             action: Action,
             cancel: bool,
         ) -> Result<Terminal, ProtocolError> {
+            execute_with_verification(backend, action, cancel, VerificationPolicy::None)
+        }
+
+        fn execute_with_verification(
+            backend: &'static str,
+            action: Action,
+            cancel: bool,
+            verification: VerificationPolicy,
+        ) -> Result<Terminal, ProtocolError> {
             let mut request = mock_action_request();
             request.action_version = PROTOCOL_VERSION;
             request.target_version = PROTOCOL_VERSION;
             request.verification_version = PROTOCOL_VERSION;
+            request.verification = verification;
             request.deadline_at_ms = now_ms() + 15_000;
-            if matches!(action, Action::Hotkey { .. }) {
+            if matches!(action, Action::Hotkey { .. } | Action::Click { .. }) {
                 request.target = TargetRef::Coordinates {
                     x: 1,
                     y: 1,
@@ -9344,15 +9358,58 @@ mod tests {
             assert!(receipt.before.is_none() && receipt.after.is_none());
         }
 
+        fn tap() -> Action {
+            Action::Click {
+                button: MouseButton::Left,
+                count: 1,
+                allow_coordinate_fallback: false,
+            }
+        }
+
         #[test]
-        fn coordinate_shortcut_is_phone_only_and_still_observed() {
+        fn unverified_tap_skips_only_phone_observations() {
+            let Terminal::Succeeded { receipt } = execute(PHONE, tap(), false).unwrap() else {
+                panic!()
+            };
+            assert_eq!(receipt.effect, Effect::ExecutedUnverified);
+            assert!(receipt.before.is_none() && receipt.after.is_none());
+            let Terminal::Succeeded { receipt } = execute("other", tap(), false).unwrap() else {
+                panic!()
+            };
+            assert!(receipt.before.is_some() && receipt.after.is_some());
+        }
+
+        #[test]
+        fn snapshot_changed_tap_keeps_both_observations() {
+            let Terminal::OutcomeUnknown { receipt, .. } =
+                execute_with_verification(PHONE, tap(), false, VerificationPolicy::SnapshotChanged)
+                    .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(receipt.effect, Effect::ExecutedUnverified);
+            assert!(receipt.before.is_some() && receipt.after.is_some());
+        }
+
+        #[test]
+        fn cancelled_tap_after_dispatch_remains_unknown() {
+            let Terminal::OutcomeUnknown { receipt, .. } = execute(PHONE, tap(), true).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(receipt.effect, Effect::Unknown);
+            assert!(receipt.before.is_none() && receipt.after.is_none());
+        }
+
+        #[test]
+        fn coordinate_shortcut_is_phone_only_and_skips_observations() {
             let chord = |letter: &str| Action::Hotkey {
                 keys: vec!["command".into(), letter.into()],
             };
             let Terminal::Succeeded { receipt } = execute(PHONE, chord("l"), false).unwrap() else {
                 panic!()
             };
-            assert!(receipt.before.is_some() && receipt.after.is_some());
+            assert!(receipt.before.is_none() && receipt.after.is_none());
             for (backend, letter) in [("other", "l"), (PHONE, "q")] {
                 assert!(matches!(
                     execute(backend, chord(letter), false),
