@@ -17,8 +17,9 @@ use idevice::core_device::{
     AppServiceClient, ButtonState, CallInfoBlob, DigitizerEdge, DigitizerEventType,
     DigitizerTarget, DisplayServiceClient, ImageFormat, IndigoHidClient, KeyboardUsage,
     MainKeyboardService, PasteboardServiceClient, ScreenCaptureServiceClient,
-    UniversalHidServiceClient, build_screen_audio_offer, build_screen_video_offer,
-    build_start_audio_parameters, build_start_video_parameters,
+    TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE, UniversalHidServiceClient,
+    build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
+    build_start_video_parameters,
 };
 use idevice::provider::RsdProvider;
 use idevice::rsd::RsdHandshake;
@@ -266,6 +267,7 @@ struct Device {
     media_failed_at: Option<std::time::Instant>,
     jpeg_unavailable: bool,
     input: Option<IndigoInput>,
+    held_touch: Option<HidContact>,
     broken: bool,
     _pairing: RemotePairingClient<RpPairingSocket<tokio::net::TcpStream>>,
 }
@@ -506,6 +508,7 @@ impl IphoneExecutor {
                     media_failed_at: None,
                     jpeg_unavailable: false,
                     input: None,
+                    held_touch: None,
                     broken: false,
                     _pairing: pairing,
                 })
@@ -560,7 +563,8 @@ impl IphoneExecutor {
         }
         let result = self.0.runtime.block_on(async {
             let result = bounded(cancellation, deadline, operation(&mut device)).await;
-            // The operation may have been dropped mid-chord. Keep the adapter alive for key-up.
+            // The operation may have been dropped mid-contact or mid-chord.
+            HidContact::finish(&mut device.held_touch).await;
             IndigoInput::finish(&mut device.input, result.is_ok()).await;
             result
         });
@@ -1293,13 +1297,25 @@ fn valid_bundle(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
-fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), ProtocolError> {
-    let valid = match action {
+fn click_duration(action: &Action) -> Option<Duration> {
+    match action {
         Action::Click {
             button: MouseButton::Left,
             count: 1,
             ..
-        } => true,
+        } => Some(Duration::from_millis(50)),
+        Action::Click {
+            button: MouseButton::Right,
+            count: 1,
+            allow_coordinate_fallback: false,
+        } => Some(Duration::from_millis(700)),
+        _ => None,
+    }
+}
+
+fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), ProtocolError> {
+    let valid = match action {
+        Action::Click { .. } => click_duration(action).is_some(),
         Action::Drag {
             button: MouseButton::Left,
             ..
@@ -1456,6 +1472,41 @@ impl Drop for Media {
     }
 }
 
+struct HidContact {
+    client: UniversalHidServiceClient<Wire>,
+    x: u16,
+    y: u16,
+}
+
+impl HidContact {
+    async fn hold(self, slot: &mut Option<Self>, duration: Duration) -> Result<(), ProtocolError> {
+        // Keep the wire outside the cancellable future until lift succeeds.
+        let contact = slot.insert(self);
+        contact
+            .client
+            .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, contact.x, contact.y, None)
+            .await
+            .map_err(|_| service_error())?;
+        tokio::time::sleep(duration).await;
+        contact.release().await?;
+        *slot = None;
+        Ok(())
+    }
+
+    async fn finish(slot: &mut Option<Self>) {
+        if let Some(mut contact) = slot.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), contact.release()).await;
+        }
+    }
+
+    async fn release(&mut self) -> Result<(), ProtocolError> {
+        self.client
+            .send_touchscreen(TOUCHSCREEN_STATE_RELEASE, self.x, self.y, None)
+            .await
+            .map_err(|_| service_error())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum IndigoKey {
     Home,
@@ -1511,6 +1562,12 @@ impl IndigoInput {
         // A cancelled write may already have reached the device.
         self.held.push(key);
         self.send(key, ButtonState::Down).await
+    }
+
+    async fn hold(&mut self, key: IndigoKey, duration: Duration) -> Result<(), ProtocolError> {
+        self.press(key).await?;
+        tokio::time::sleep(duration).await;
+        self.release().await
     }
 
     async fn scroll(
@@ -1606,18 +1663,19 @@ async fn perform(
         let input = device.input.as_mut().ok_or_else(service_error)?;
         *started = true;
         if let Some(display) = contact_display {
-            input
-                .press(IndigoKey::Contact {
-                    display,
-                    x: point.x,
-                    y: point.y,
-                })
-                .await?;
-            if let Action::Scroll { direction, .. } = action {
-                input.scroll(direction, &record.displays[0]).await?;
-            } else {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            let key = IndigoKey::Contact {
+                display,
+                x: point.x,
+                y: point.y,
+            };
+            if let Some(duration) = click_duration(action) {
+                return input.hold(key, duration).await;
             }
+            let Action::Scroll { direction, .. } = action else {
+                return Err(service_error());
+            };
+            input.press(key).await?;
+            input.scroll(direction, &record.displays[0]).await?;
             return input.release().await;
         }
         if address_shortcut(action) {
@@ -1644,7 +1702,16 @@ async fn perform(
     check_protocol_boundary(cancellation, deadline)?;
     *started = true;
     match action {
-        Action::Click { .. } => touch.tap(x, y).await.map_err(|_| service_error()),
+        Action::Click { .. } => {
+            let duration = click_duration(action).ok_or_else(service_error)?;
+            HidContact {
+                client: touch,
+                x,
+                y,
+            }
+            .hold(&mut device.held_touch, duration)
+            .await
+        }
         Action::Drag { .. } | Action::Scroll { .. } => {
             let (end_x, end_y) = match (action, destination.as_ref()) {
                 (Action::Drag { .. }, Some(to)) => hid_point(to, display),
@@ -1830,6 +1897,109 @@ mod tests {
             .await
             .unwrap();
         (IndigoInput::new(IndigoHidClient::new(xpc)), rx)
+    }
+
+    #[test]
+    fn long_press_requires_one_right_click_without_coordinate_fallback() {
+        let click = |count| Action::Click {
+            button: MouseButton::Right,
+            count,
+            allow_coordinate_fallback: false,
+        };
+        assert!(validate_action(&click(1), false).is_ok());
+        assert_eq!(click_duration(&click(1)), Some(Duration::from_millis(700)));
+        for count in [0, 2, 3] {
+            assert!(validate_action(&click(count), false).is_err());
+        }
+        assert!(
+            validate_action(
+                &Action::Click {
+                    button: MouseButton::Middle,
+                    count: 1,
+                    allow_coordinate_fallback: false
+                },
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn long_press_lifts_once_at_the_same_point_on_completion_or_cancellation() {
+        use tokio::io::AsyncReadExt;
+        Runtime::new().unwrap().block_on(async {
+            let duration = click_duration(&Action::Click {
+                button: MouseButton::Right,
+                count: 1,
+                allow_coordinate_fallback: false,
+            })
+            .unwrap();
+            for cancel in [false, true] {
+                let (tx, mut peer) = tokio::io::duplex(8192);
+                let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+                    .await
+                    .unwrap();
+                let contact = HidContact {
+                    client: UniversalHidServiceClient::new(xpc),
+                    x: 75,
+                    y: 450,
+                };
+                let (input, mut secondary) = indigo_wire().await;
+                let key = IndigoKey::Contact {
+                    display: 2,
+                    x: 75,
+                    y: 450,
+                };
+                let mut hid = None;
+                let mut indigo = Some(input);
+                let token = CancellationToken::default();
+                let start = std::time::Instant::now();
+                let result = bounded(&token, i64::MAX, async {
+                    tokio::try_join!(
+                        contact.hold(&mut hid, duration),
+                        indigo.as_mut().unwrap().hold(key, duration),
+                        async {
+                            if cancel {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                token.cancel();
+                            }
+                            Ok(())
+                        }
+                    )?;
+                    Ok(())
+                })
+                .await;
+                if cancel {
+                    assert!(matches!(result, Err(ProtocolError::ObservationCancelled)));
+                } else {
+                    result.as_ref().unwrap();
+                    assert!(start.elapsed() >= duration);
+                }
+                HidContact::finish(&mut hid).await;
+                IndigoInput::finish(&mut indigo, result.is_ok()).await;
+                drop(indigo);
+                let mut bytes = Vec::new();
+                peer.read_to_end(&mut bytes).await.unwrap();
+                let states: Vec<_> = bytes
+                    .windows(8)
+                    .filter(|w| w[..3] == [9, 1, 5] && w[4..] == [75, 0, 194, 1])
+                    .map(|w| w[3])
+                    .collect();
+                assert_eq!(
+                    states,
+                    [TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE]
+                );
+                let (mut expected, mut reference) = indigo_wire().await;
+                expected.send(key, ButtonState::Down).await.unwrap();
+                expected.send(key, ButtonState::Up).await.unwrap();
+                drop(expected);
+                let mut events = Vec::new();
+                let mut actual = Vec::new();
+                reference.read_to_end(&mut events).await.unwrap();
+                secondary.read_to_end(&mut actual).await.unwrap();
+                assert!(actual == events);
+            }
+        });
     }
 
     #[test]
@@ -2102,6 +2272,11 @@ mod tests {
         );
         for action in [
             tap,
+            Action::Click {
+                button: MouseButton::Right,
+                count: 1,
+                allow_coordinate_fallback: false,
+            },
             scroll,
             shortcut,
             Action::Press {
