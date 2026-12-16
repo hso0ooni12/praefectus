@@ -14,10 +14,11 @@ use crate::iphone_transport::{
 use idevice::ReadWrite;
 use idevice::core_device::CoreDeviceServiceClient;
 use idevice::core_device::{
-    AppServiceClient, ButtonState, CallInfoBlob, DisplayServiceClient, ImageFormat,
-    IndigoHidClient, KeyboardUsage, MainKeyboardService, PasteboardServiceClient,
-    ScreenCaptureServiceClient, UniversalHidServiceClient, build_screen_audio_offer,
-    build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters,
+    AppServiceClient, ButtonState, CallInfoBlob, DigitizerEdge, DigitizerEventType,
+    DigitizerTarget, DisplayServiceClient, ImageFormat, IndigoHidClient, KeyboardUsage,
+    MainKeyboardService, PasteboardServiceClient, ScreenCaptureServiceClient,
+    UniversalHidServiceClient, build_screen_audio_offer, build_screen_video_offer,
+    build_start_audio_parameters, build_start_video_parameters,
 };
 use idevice::provider::RsdProvider;
 use idevice::rsd::RsdHandshake;
@@ -1121,6 +1122,7 @@ impl Drop for Media {
 enum IndigoKey {
     Home,
     Keyboard(u64),
+    Contact { display: u64, x: i64, y: i64 },
 }
 
 struct IndigoInput {
@@ -1144,6 +1146,20 @@ impl IndigoInput {
         match key {
             IndigoKey::Home => self.client.send_button(0x0c, 0x40, state).await,
             IndigoKey::Keyboard(usage) => self.client.send_keyboard(usage, state).await,
+            IndigoKey::Contact { display, x, y } => {
+                self.client
+                    .send_digitizer(
+                        (x as f64, y as f64),
+                        None,
+                        match state {
+                            ButtonState::Down => DigitizerEventType::Start,
+                            ButtonState::Up => DigitizerEventType::End,
+                        },
+                        DigitizerEdge::None,
+                        DigitizerTarget::Display(display),
+                    )
+                    .await
+            }
         }
         .map_err(|_| service_error())
     }
@@ -1172,7 +1188,13 @@ async fn perform(
     started: &mut bool,
 ) -> Result<(), ProtocolError> {
     // Open the required services before the final frame check.
-    let indigo_only = is_home(action)
+    // Raw mainTouchscreen reports cannot select a secondary panel without a stream.
+    let tap_display = match (&device.display, &device.media, action) {
+        (Some((_, id)), None, Action::Click { .. }) if *id > 1 => Some(*id as u64),
+        _ => None,
+    };
+    let indigo_only = tap_display.is_some()
+        || is_home(action)
         || address_shortcut(action)
         || matches!(action, Action::Press { key, .. } if key == "return");
     let touch: Option<UniversalHidServiceClient<Wire>> = if indigo_only {
@@ -1206,7 +1228,15 @@ async fn perform(
             .input
             .insert(IndigoInput::new(keys.ok_or_else(service_error)?));
         *started = true;
-        if address_shortcut(action) {
+        if let Some(display) = tap_display {
+            input
+                .press(IndigoKey::Contact {
+                    display,
+                    x: point.x,
+                    y: point.y,
+                })
+                .await?;
+        } else if address_shortcut(action) {
             input.press(IndigoKey::Keyboard(0xe3)).await?;
             check_protocol_boundary(cancellation, deadline)?;
             input.press(IndigoKey::Keyboard(0x0f)).await?;
@@ -1414,7 +1444,7 @@ mod tests {
 
     #[test]
     fn cancelled_indigo_input_releases_home_and_shift_chords_before_disconnect() {
-        use IndigoKey::{Home, Keyboard};
+        use IndigoKey::{Contact, Home, Keyboard};
         use tokio::io::AsyncReadExt;
 
         async fn wire() -> (IndigoInput, tokio::io::DuplexStream) {
@@ -1428,6 +1458,11 @@ mod tests {
         Runtime::new().unwrap().block_on(async {
             for chord in [
                 &[Home][..],
+                &[Contact {
+                    display: 2,
+                    x: 103,
+                    y: 944,
+                }],
                 &[Keyboard(0xe1)],
                 &[Keyboard(0xe1), Keyboard(4)],
             ] {
