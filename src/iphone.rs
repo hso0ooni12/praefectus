@@ -59,7 +59,7 @@ pub struct IphoneConfig {
 }
 
 impl IphoneConfig {
-    /// Allow Home, taps, Command-L and text entry (including Return) across pixel changes on the same display.
+    /// Allow Home, taps, scrolling, Command-L and text entry across pixel changes on the same display.
     /// A moved control or a change of focus can redirect input. Off by default.
     #[must_use]
     pub fn allow_dynamic_input(mut self) -> Self {
@@ -786,7 +786,10 @@ fn dynamic_input(action: &Action, enabled: bool) -> bool {
     enabled
         && (matches!(
             action,
-            Action::Click { .. } | Action::TypeText { .. } | Action::Paste { .. }
+            Action::Click { .. }
+                | Action::Scroll { amount: 1, .. }
+                | Action::TypeText { .. }
+                | Action::Paste { .. }
         ) || is_home(action)
             || address_shortcut(action)
             || matches!(action, Action::Press { key, .. } if key == "return"))
@@ -1319,6 +1322,39 @@ impl IndigoInput {
         self.send(key, ButtonState::Down).await
     }
 
+    async fn scroll(
+        &mut self,
+        direction: &Direction,
+        panel: &DisplayGeometry,
+    ) -> Result<(), ProtocolError> {
+        let Some(IndigoKey::Contact { display, x, y }) = self.held.last_mut() else {
+            return Err(service_error());
+        };
+        let (start_x, start_y) = (*x, *y);
+        let (dx, dy) = match direction {
+            Direction::Down => (0, -panel.height / 4),
+            Direction::Up => (0, panel.height / 4),
+            Direction::Right => (-panel.width / 4, 0),
+            Direction::Left => (panel.width / 4, 0),
+        };
+        for i in 1..=20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            *x = (start_x + dx * i / 20).clamp(0, panel.width - 1);
+            *y = (start_y + dy * i / 20).clamp(0, panel.height - 1);
+            self.client
+                .send_digitizer(
+                    (*x as f64, *y as f64),
+                    None,
+                    DigitizerEventType::Position,
+                    DigitizerEdge::None,
+                    DigitizerTarget::Display(*display),
+                )
+                .await
+                .map_err(|_| service_error())?;
+        }
+        Ok(())
+    }
+
     async fn release(&mut self) -> Result<(), ProtocolError> {
         while let Some(&key) = self.held.last() {
             self.send(key, ButtonState::Up).await?;
@@ -1338,11 +1374,13 @@ async fn perform(
 ) -> Result<(), ProtocolError> {
     // Open the required services before the final frame check.
     // Raw mainTouchscreen reports cannot select a secondary panel without a stream.
-    let tap_display = match (&device.display, &device.media, action) {
-        (Some((_, id)), None, Action::Click { .. }) if *id > 1 => Some(*id as u64),
+    let contact_display = match (&device.display, &device.media, action) {
+        (Some((_, id)), None, Action::Click { .. } | Action::Scroll { .. }) if *id > 1 => {
+            Some(*id as u64)
+        }
         _ => None,
     };
-    let indigo_only = tap_display.is_some()
+    let indigo_only = contact_display.is_some()
         || is_home(action)
         || address_shortcut(action)
         || matches!(action, Action::Press { key, .. } if key == "return");
@@ -1372,7 +1410,7 @@ async fn perform(
         check_protocol_boundary(cancellation, deadline)?;
         let input = device.input.as_mut().ok_or_else(service_error)?;
         *started = true;
-        if let Some(display) = tap_display {
+        if let Some(display) = contact_display {
             input
                 .press(IndigoKey::Contact {
                     display,
@@ -1380,8 +1418,11 @@ async fn perform(
                     y: point.y,
                 })
                 .await?;
-            // Match Universal HID's 50 ms contact with no post-release delay.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Action::Scroll { direction, .. } = action {
+                input.scroll(direction, &record.displays[0]).await?;
+            } else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             return input.release().await;
         }
         if address_shortcut(action) {
@@ -1597,6 +1638,57 @@ mod tests {
     }
 
     #[test]
+    fn secondary_scroll_moves_on_the_selected_panel_and_releases_at_destination() {
+        use tokio::io::AsyncReadExt;
+        Runtime::new().unwrap().block_on(async {
+            let (mut input, mut peer) = indigo_wire().await;
+            let drain = tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                peer.read_to_end(&mut bytes).await.unwrap();
+                bytes
+            });
+            let panel = &screen().coordinates.displays[0];
+            input
+                .press(IndigoKey::Contact {
+                    display: 2,
+                    x: 75,
+                    y: 450,
+                })
+                .await
+                .unwrap();
+            input.scroll(&Direction::Down, panel).await.unwrap();
+            input.release().await.unwrap();
+            drop(input);
+            let (mut expected, mut reference) = indigo_wire().await;
+            let reference_bytes = tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                reference.read_to_end(&mut bytes).await.unwrap();
+                bytes
+            });
+            for i in 0..=21 {
+                let event = match i {
+                    0 => DigitizerEventType::Start,
+                    21 => DigitizerEventType::End,
+                    _ => DigitizerEventType::Position,
+                };
+                expected
+                    .client
+                    .send_digitizer(
+                        (75.0, (450 - i.min(20) * 150 / 20) as f64),
+                        None,
+                        event,
+                        DigitizerEdge::None,
+                        DigitizerTarget::Display(2),
+                    )
+                    .await
+                    .unwrap();
+            }
+            drop(expected);
+            assert!(drain.await.unwrap() == reference_bytes.await.unwrap());
+        });
+    }
+
+    #[test]
     fn successful_indigo_actions_share_a_wire_until_an_error() {
         use tokio::io::AsyncReadExt;
 
@@ -1793,7 +1885,11 @@ mod tests {
             direction: Direction::Down,
             amount: 1,
         };
-        assert!(validate_action_frame(record, &changed, &target, &scroll, true).is_err());
+        let drag = Action::Drag {
+            to: screen.target(75, 150).unwrap(),
+            button: MouseButton::Left,
+        };
+        assert!(validate_action_frame(record, &changed, &target, &drag, true).is_err());
         let mut moved = changed.clone();
         moved.display_geometry_hash = "d".repeat(64);
         let shortcut = Action::Hotkey {
@@ -1811,6 +1907,7 @@ mod tests {
         );
         for action in [
             tap,
+            scroll,
             shortcut,
             Action::Press {
                 key: "return".into(),
