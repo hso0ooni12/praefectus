@@ -629,14 +629,10 @@ impl IphoneExecutor {
                 {
                     let port = service.port;
                     let mut adapter = device.adapter.clone();
-                    tokio::spawn(async move {
-                        if let Ok(Ok(stream)) =
-                            tokio::time::timeout(Duration::from_secs(2), adapter.connect(port))
-                                .await
-                        {
-                            ax::listen(Box::new(stream), tx).await;
-                        }
-                    });
+                    tokio::spawn(ax::listen(
+                        async move || Some(Box::new(adapter.connect(port).await.ok()?) as Wire),
+                        tx,
+                    ));
                 }
             }
             let preview = if allow_video && device.allow_dynamic_input {

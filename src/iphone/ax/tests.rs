@@ -23,27 +23,32 @@ fn push(change: impl FnOnce(&mut [Value])) -> Vec<u8> {
     invoke(9, "processDataFromRemoteDevice:", &arg).unwrap()
 }
 
+async fn handshake(peer: &mut Wire) {
+    assert_eq!(receive(peer).await.unwrap().id, 1);
+    let mut ask = invoke(4, "hostAPIVersion", &[]).unwrap();
+    ask[28] = 1;
+    send(peer, &ask).await.unwrap();
+    assert_eq!(receive(peer).await.unwrap().id, 2);
+    let response = receive(peer).await.unwrap();
+    assert_eq!((response.id, response.kind), (4, 3));
+    send(
+        peer,
+        &message([2, 1, 0, 0], 3, &[], &scalar(7.into()).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receive(peer).await.unwrap().id, 3);
+}
+
 #[tokio::test]
 async fn subscription_handles_version_fragmented_push_and_invalid_update() {
     let (client, peer) = tokio::io::duplex(16384);
+    let mut client = Some(Box::new(client) as Wire);
     let mut peer: Wire = Box::new(peer);
     let (tx, mut rx) = watch::channel(None);
-    let task = tokio::spawn(listen(Box::new(client), tx));
+    let task = tokio::spawn(listen(async move || client.take(), tx));
     tokio::time::timeout(Duration::from_secs(3), async {
-        assert_eq!(receive(&mut peer).await.unwrap().id, 1);
-        let mut ask = invoke(4, "hostAPIVersion", &[]).unwrap();
-        ask[28] = 1;
-        send(&mut peer, &ask).await.unwrap();
-        assert_eq!(receive(&mut peer).await.unwrap().id, 2);
-        let response = receive(&mut peer).await.unwrap();
-        assert_eq!((response.id, response.kind), (4, 3));
-        send(
-            &mut peer,
-            &message([2, 1, 0, 0], 3, &[], &scalar(7.into()).unwrap()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(receive(&mut peer).await.unwrap().id, 3);
+        handshake(&mut peer).await;
         rx.borrow_and_update();
         let mut packet = push(|_| {});
         packet[10] = 2;
@@ -71,6 +76,45 @@ async fn subscription_handles_version_fragmented_push_and_invalid_update() {
         assert!(rx.borrow().is_none());
         drop(rx);
         task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reconnects_after_failed_connect_silent_subscription_and_eof() {
+    let (tx, mut rx) = watch::channel(None);
+    let (peers, mut incoming) = tokio::sync::mpsc::channel(1);
+    let mut fail = true;
+    let task = tokio::spawn(listen(
+        async move || {
+            if std::mem::take(&mut fail) {
+                return None;
+            }
+            let (client, peer) = tokio::io::duplex(16384);
+            peers.send(Box::new(peer) as Wire).await.unwrap();
+            Some(Box::new(client) as Wire)
+        },
+        tx,
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut silent = incoming.recv().await.unwrap();
+        handshake(&mut silent).await;
+        assert_eq!(silent.read(&mut [0]).await.unwrap(), 0);
+        for _ in 0..2 {
+            let mut peer = incoming.recv().await.unwrap();
+            handshake(&mut peer).await;
+            rx.borrow_and_update();
+            send(&mut peer, &push(|_| {})).await.unwrap();
+            rx.changed().await.unwrap();
+            assert!(rx.borrow().is_some());
+            drop(peer);
+            rx.changed().await.unwrap();
+            assert!(rx.borrow().is_none());
+        }
+        drop(rx);
+        task.await.unwrap();
+        assert!(incoming.recv().await.is_none());
     })
     .await
     .unwrap();

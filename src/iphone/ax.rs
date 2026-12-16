@@ -27,17 +27,27 @@ pub(super) struct Control {
 type Updates = watch::Sender<Option<(Instant, Vec<Control>)>>;
 const MAGIC: u32 = 0x1f3d5b79;
 const MAX_FRAME: usize = 4 << 20;
+const RETRY: Duration = Duration::from_millis(250);
 
-pub(super) async fn listen(mut stream: Wire, tx: Updates) {
-    tx.send_replace(None);
+pub(super) async fn listen(mut connect: impl AsyncFnMut() -> Option<Wire>, tx: Updates) {
     tokio::select! {
+        biased;
         _ = tx.closed() => (),
-        _ = subscribe(&mut stream, &tx) => (),
+        _ = async {
+            let mut delay = RETRY;
+            loop {
+                if let Ok(Some(mut stream)) = tokio::time::timeout(Duration::from_secs(2), connect()).await {
+                    subscribe(&mut stream, &tx, &mut delay).await;
+                    tx.send_replace(None);
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(8));
+            }
+        } => (),
     }
-    tx.send_replace(None);
 }
 
-async fn subscribe(stream: &mut Wire, tx: &Updates) -> Option<()> {
+async fn subscribe(stream: &mut Wire, tx: &Updates, delay: &mut Duration) -> Option<()> {
     let capabilities = archive(plist!(array ["$null",
         {"$class": uid(2), "NS.keys": [uid(3), uid(4)], "NS.objects": [uid(5), uid(6)]},
         {"$classname": "NSDictionary", "$classes": ["NSDictionary", "NSObject"]},
@@ -63,11 +73,19 @@ async fn subscribe(stream: &mut Wire, tx: &Updates) -> Option<()> {
         &invoke(3, "clientNeedsAccessibility:", &scalar(true.into())?)?,
     )
     .await?;
+    let mut first = Some(tokio::time::Instant::now() + Duration::from_secs(5));
     loop {
-        let frame = receive(stream).await?;
+        let frame = match first {
+            Some(deadline) => tokio::time::timeout_at(deadline, receive(stream)).await.ok()??,
+            None => receive(stream).await?,
+        };
         if frame.push {
             let at = Instant::now();
             let controls = tree::decode(&frame.aux);
+            if controls.is_some() {
+                first = None;
+                *delay = RETRY;
+            }
             tx.send_replace(controls.map(|items| (at, items)));
         }
     }
