@@ -2028,29 +2028,27 @@ mod tests {
                 let service = client.create_main_keyboard().await.unwrap();
                 let mut held = Some(HidKeyboard { client, service });
                 let token = CancellationToken::default();
-                let deadline = if mode == "deadline" {
-                    now_ms() + 25
-                } else {
-                    i64::MAX
-                };
-                let result = bounded(&token, deadline, async {
-                    let keyboard = held.as_mut().unwrap();
-                    keyboard
-                        .client
-                        .set_main_keyboard_usages(
-                            &mut keyboard.service,
-                            [
-                                KeyboardUsage::new(0xe3).unwrap(),
-                                KeyboardUsage::new(0x19).unwrap(),
-                            ],
-                        )
-                        .await
-                        .map_err(|_| service_error())?;
+                let keyboard = held.as_mut().unwrap();
+                keyboard
+                    .client
+                    .set_main_keyboard_usages(
+                        &mut keyboard.service,
+                        [
+                            KeyboardUsage::new(0xe3).unwrap(),
+                            KeyboardUsage::new(0x19).unwrap(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                let result = bounded(&token, i64::MAX, async {
                     match mode {
                         "cancel" => token.cancel(),
+                        "deadline" => {
+                            return bounded(&token, now_ms() - 1, std::future::pending()).await;
+                        }
                         "error" => return Err(service_error()),
                         "complete" => {
-                            keyboard.release().await?;
+                            held.as_mut().unwrap().release().await?;
                             held = None;
                             return Ok(());
                         }
@@ -2101,25 +2099,35 @@ mod tests {
                 };
                 let mut held = None;
                 let token = CancellationToken::default();
-                let deadline = if mode == "deadline" {
-                    now_ms() + 25
-                } else {
-                    i64::MAX
-                };
-                let result = bounded(&token, deadline, async {
-                    tokio::try_join!(touch.drag(&mut held, (275, 650), &token, deadline), async {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                        if mode == "cancel" {
-                            token.cancel();
-                        }
-                        if mode == "error" {
-                            return Err(service_error());
-                        }
+                let mut bytes = Vec::new();
+                let result = {
+                    let drag = touch.drag(&mut held, (275, 650), &token, i64::MAX);
+                    tokio::pin!(drag);
+                    tokio::select! {
+                        result = &mut drag => panic!("drag ended before first contact: {result:?}"),
+                        _ = async {
+                            while !bytes.windows(8).any(|w| w[..4] == [9, 1, 5, TOUCHSCREEN_STATE_CONTACT]) {
+                                assert_ne!(peer.read_buf(&mut bytes).await.unwrap(), 0);
+                            }
+                        } => {}
+                    }
+                    // Expire only after a contact reaches the mock wire, regardless
+                    // of how long the scheduler took to begin the drag.
+                    let deadline = if mode == "deadline" { now_ms() - 1 } else { i64::MAX };
+                    bounded(&token, deadline, async {
+                        tokio::try_join!(&mut drag, async {
+                            if mode == "cancel" {
+                                token.cancel();
+                            }
+                            if mode == "error" {
+                                return Err(service_error());
+                            }
+                            Ok(())
+                        })?;
                         Ok(())
-                    })?;
-                    Ok(())
-                })
-                .await;
+                    })
+                    .await
+                };
                 match mode {
                     "cancel" => assert!(matches!(result, Err(ProtocolError::ObservationCancelled))),
                     "deadline" => assert!(matches!(result, Err(ProtocolError::ObservationExpired))),
@@ -2130,7 +2138,6 @@ mod tests {
                     }
                 }
                 HidContact::finish(&mut held).await;
-                let mut bytes = Vec::new();
                 peer.read_to_end(&mut bytes).await.unwrap();
                 let reports: Vec<_> = bytes.windows(8).filter(|w| w[..3] == [9, 1, 5]).collect();
                 let states: Vec<_> = reports.iter().map(|w| w[3]).collect();
