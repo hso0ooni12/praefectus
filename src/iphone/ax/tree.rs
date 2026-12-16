@@ -234,10 +234,17 @@ fn control(
         0 | 1 if traits & (1 << 53) != 0 => "switch",
         0 | 1 if traits & 2 != 0 => "link",
         0 | 1 if traits & 1 != 0 => "button",
+        0 | 1 if traits & (1 << 6) != 0 => "text",
         _ => return None,
     };
     let label = attrs.get(&33)?.text()?;
-    if label.len() > 256 || label.trim().is_empty() || label.contains(char::is_control) {
+    let readable = matches!(role, "text" | "cell");
+    if label.len() > if readable { 2048 } else { 256 }
+        || label.trim().is_empty()
+        || label
+            .chars()
+            .any(|c| c.is_control() && !(readable && c.is_ascii_whitespace()))
+    {
         return None;
     }
     let [x, y, w, h] = rect(*attrs.get(&21)?)?;
@@ -245,7 +252,7 @@ fn control(
         return None;
     }
     Some(Control {
-        label: label.trim().into(),
+        label: label.split_whitespace().collect::<Vec<_>>().join(" "),
         role: role.into(),
         aspect: width / height,
         x: (x + w / 2.0) / width,

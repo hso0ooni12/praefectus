@@ -12,7 +12,9 @@ Build `praefectus-iphone-host` as a static library and import [Bridge.h](Bridge.
 
 For experimental live observations, include `live_video` in `observe`. Both values opt into read-only accessibility updates when the device supports them. Treat `controls` as private, untrusted screen data. It contains labels, roles and normalized centers measured from the top left, or null when unavailable. No overlay or focus change is requested.
 
-Use `live_video: true` with dynamic input to allow a recent, same-size JPEG from the active display stream. Check `video` in the result, since the same file path can contain either JPEG or PNG. Use `false` for a PNG before a drag. Omit the field for the original PNG-only response. The executor still checks the display before input.
+Use entries with role `text` as reading evidence only, never as tap targets. A snapshot includes only eligible onscreen elements, not an app’s full dataset. Live captures can be JPEG or PNG. Decode the image by its signature.
+
+Use `live_video: true` with dynamic input to allow a recent, same-size JPEG from the display stream or a fresh screenshot. `video` indicates JPEG encoding, not whether the stream is connected. Use `false` for a PNG before a drag. Omit the field for the original PNG-only response. The executor still checks the display before input.
 
 ### Experimental pairing on iOS 27
 

@@ -76,7 +76,9 @@ async fn subscribe(stream: &mut Wire, tx: &Updates, delay: &mut Duration) -> Opt
     let mut first = Some(tokio::time::Instant::now() + Duration::from_secs(5));
     loop {
         let frame = match first {
-            Some(deadline) => tokio::time::timeout_at(deadline, receive(stream)).await.ok()??,
+            Some(deadline) => tokio::time::timeout_at(deadline, receive(stream))
+                .await
+                .ok()??,
             None => receive(stream).await?,
         };
         if frame.push {

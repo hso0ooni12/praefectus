@@ -142,6 +142,22 @@ fn omits_secure_disabled_remote_unlabelled_and_offscreen_targets() {
     }
 }
 
+#[test]
+fn keeps_multiline_reading_labels_separate_from_buttons() {
+    for (kind, role) in [(1, "text"), (75, "cell")] {
+        let packet = push(|a| {
+            a[17] = format!("Subject\n{}", "preview ".repeat(40)).into();
+            a[18] = Value::from(kind as u64);
+            a[20] = (1_u64 << 6).into();
+        });
+        let len = u32::from_le_bytes(packet[36..40].try_into().unwrap()) as usize;
+        let items = tree::decode(&packet[48..48 + len]).unwrap();
+        assert_eq!(items[0].role, role);
+        assert!(items[0].label.starts_with("Subject preview"));
+        assert!(items[0].label.len() > 256);
+    }
+}
+
 #[tokio::test]
 async fn oversized_frame_is_rejected_before_reading_body() {
     let (client, mut peer) = tokio::io::duplex(64);
