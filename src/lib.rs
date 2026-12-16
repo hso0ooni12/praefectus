@@ -4433,6 +4433,14 @@ impl<E: Executor> Engine<E> {
         validate_request(request)?;
         let action_hash = normalized_action_hash(request)?;
         let authority = self.authority.verify(request, &action_hash)?;
+        if matches!(request.target, TargetRef::Coordinates { .. })
+            && matches!(request.action, Action::Hotkey { .. })
+            && !self.executor.capabilities()?.is_iphone()
+        {
+            return Err(ProtocolError::InvalidRequest(
+                "coordinate hotkeys require the iPhone backend".into(),
+            ));
+        }
         let effect_deadline_at_ms = request.deadline_at_ms.min(authority.expires_at_ms);
         let session_isolation = self.executor.session_isolation();
         let outcome_key = OutcomeKey {
@@ -4567,11 +4575,31 @@ impl<E: Executor> Engine<E> {
             );
         }
 
-        let before = match self.executor.observe_with_boundary(
-            &request.target,
-            cancellation,
-            effect_deadline_at_ms,
-        ) {
+        // CoreDevice launches address a bundle directly, not a screen snapshot.
+        let skip_capture = capabilities.is_iphone()
+            && request.interaction_mode == InteractionMode::Interactive
+            && matches!(request.target, TargetRef::None)
+            && matches!(request.verification, VerificationPolicy::None)
+            && matches!(
+                request.action,
+                Action::Application {
+                    operation: ApplicationOperation::Launch,
+                    ..
+                } | Action::Open {
+                    app: Some(_),
+                    no_focus: false,
+                    ..
+                }
+            );
+        let observe = || {
+            if skip_capture {
+                return Ok(None);
+            }
+            self.executor
+                .observe_with_boundary(&request.target, cancellation, effect_deadline_at_ms)
+                .map(Some)
+        };
+        let before = match observe() {
             Ok(observation) => observation,
             Err(error) => {
                 let terminal = protocol_failure(error);
@@ -4645,7 +4673,7 @@ impl<E: Executor> Engine<E> {
                     empty_receipt(request, &action_hash, Effect::Unknown, session_isolation);
                 receipt.started_at_ms = started_at_ms;
                 receipt.finished_at_ms = now_ms();
-                receipt.before = Some(before.evidence);
+                receipt.before = before.map(|value| value.evidence);
                 receipt.backend = dispatch.backend;
                 receipt.fallback_chain = dispatch.fallback_chain;
                 receipt.context_preservation = self.context_preservation(
@@ -4672,19 +4700,15 @@ impl<E: Executor> Engine<E> {
                     cancellation,
                     effect_deadline_at_ms,
                 );
-                let after = self.executor.observe_with_boundary(
-                    &request.target,
-                    cancellation,
-                    effect_deadline_at_ms,
-                );
+                let after = observe();
                 let expected_target_fingerprint_hash = match &request.target {
                     TargetRef::Element { target } => Some(target.fingerprint_hash.clone()),
                     _ => None,
                 };
                 let (mut effect, mut warnings) = verify(
                     &request.verification,
-                    &before,
-                    after.as_ref().ok(),
+                    before.as_ref(),
+                    after.as_ref().ok().and_then(Option::as_ref),
                     expected_target_fingerprint_hash.as_deref(),
                 );
                 let post_dispatch_boundary_unknown = cancellation.is_cancelled()
@@ -4719,8 +4743,8 @@ impl<E: Executor> Engine<E> {
                     interaction_mode: request.interaction_mode,
                     context_preservation,
                     effect,
-                    before: Some(before.evidence),
-                    after: after.ok().map(|value| value.evidence),
+                    before: before.map(|value| value.evidence),
+                    after: after.ok().flatten().map(|value| value.evidence),
                     warnings,
                 };
                 if !matches!(receipt.effect, Effect::Unknown)
@@ -4748,7 +4772,7 @@ impl<E: Executor> Engine<E> {
                     empty_receipt(request, &action_hash, Effect::Unknown, session_isolation);
                 receipt.started_at_ms = started_at_ms;
                 receipt.finished_at_ms = now_ms();
-                receipt.before = Some(before.evidence);
+                receipt.before = before.map(|value| value.evidence);
                 receipt.context_preservation = self.context_preservation(
                     request.interaction_mode,
                     session_isolation,
@@ -4892,6 +4916,14 @@ impl<E: Executor> Engine<E> {
     }
 }
 
+impl Capabilities {
+    fn is_iphone(&self) -> bool {
+        cfg!(feature = "iphone")
+            && self.platform == "ios"
+            && self.backend == "praefectus-iphone-coredevice"
+    }
+}
+
 fn strict_action_capability<'a>(
     capabilities: &'a Capabilities,
     action: &Action,
@@ -4910,7 +4942,8 @@ fn strict_action_capability<'a>(
             "invoke" | "set_value" | "select_text" | "perform_secondary_action" => {
                 capability.delivery_route == DeliveryRoute::TargetAddressed
             }
-            "application" => {
+            "open" if !capabilities.is_iphone() => false,
+            "application" | "open" => {
                 capability.delivery_route == DeliveryRoute::Pointer
                     && capability.background_support == BackgroundSupport::Unavailable
             }
@@ -7220,6 +7253,8 @@ fn validate_request(request: &ActionRequest) -> Result<(), ProtocolError> {
                 | Action::TypeText { .. }
                 | Action::Paste { .. }
         )
+        && !(cfg!(feature = "iphone")
+            && matches!(&request.action, Action::Hotkey { keys } if keys == &["command", "l"]))
     {
         return Err(ProtocolError::InvalidRequest(
             "coordinate targets support only input actions".to_string(),
@@ -7519,11 +7554,11 @@ pub fn element_fingerprint_hash(fingerprint: &ElementFingerprint) -> Result<Stri
 
 fn verify(
     policy: &VerificationPolicy,
-    before: &Observation,
+    before: Option<&Observation>,
     after: Option<&Observation>,
     expected_target_fingerprint_hash: Option<&str>,
 ) -> (Effect, Vec<String>) {
-    match (policy, after) {
+    match (policy, before.zip(after)) {
         (VerificationPolicy::None, _) => (
             Effect::ExecutedUnverified,
             vec!["post-action verification was not requested".to_string()],
@@ -7532,7 +7567,7 @@ fn verify(
             Effect::ExecutedUnverified,
             vec!["post-action observation failed".to_string()],
         ),
-        (VerificationPolicy::SnapshotChanged, Some(after))
+        (VerificationPolicy::SnapshotChanged, Some((before, after)))
             if before.evidence.observation_hash != after.evidence.observation_hash =>
         {
             (
@@ -7547,7 +7582,7 @@ fn verify(
             Effect::ExecutedUnverified,
             vec!["post-action observation did not change".to_string()],
         ),
-        (VerificationPolicy::TargetValueHash { sha256 }, Some(after))
+        (VerificationPolicy::TargetValueHash { sha256 }, Some((before, after)))
             if after.state.get("value_hash").and_then(Value::as_str) == Some(sha256.as_str())
                 && before.evidence.target_fingerprint_hash.is_some()
                 && before.evidence.target_fingerprint_hash
@@ -7563,7 +7598,7 @@ fn verify(
             Effect::ExecutedUnverified,
             vec!["target value hash did not match the expected value".to_string()],
         ),
-        (VerificationPolicy::TargetState { expected }, Some(after))
+        (VerificationPolicy::TargetState { expected }, Some((before, after)))
             if &after.state == expected
                 && before.evidence.target_fingerprint_hash.is_some()
                 && before.evidence.target_fingerprint_hash
@@ -9125,6 +9160,207 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "iphone")]
+    mod iphone_execution {
+        use super::mock_action_request;
+        use crate::*;
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::sync::atomic::AtomicUsize;
+
+        const PHONE: &str = "praefectus-iphone-coredevice";
+
+        struct Probe {
+            backend: &'static str,
+            cancel_at_dispatch: bool,
+            captures: AtomicUsize,
+            dispatches: AtomicUsize,
+        }
+
+        impl Executor for Probe {
+            fn capabilities(&self) -> Result<Capabilities, ProtocolError> {
+                let mut actions = vec!["application", "hotkey"];
+                if self.backend == PHONE {
+                    actions.push("open");
+                }
+                Ok(Capabilities {
+                    platform: "ios".into(),
+                    backend: self.backend.into(),
+                    session_isolation: SessionIsolation::SharedDesktop,
+                    action_capabilities: actions
+                        .iter()
+                        .map(|name| ActionCapability {
+                            action: name.to_string(),
+                            delivery_route: DeliveryRoute::Pointer,
+                            background_support: BackgroundSupport::Unavailable,
+                        })
+                        .collect(),
+                    supported_actions: actions.into_iter().map(String::from).collect(),
+                    permissions: Default::default(),
+                    display_geometry_hash: "0".repeat(64),
+                })
+            }
+
+            fn observe(&self, _: &TargetRef) -> Result<Observation, ProtocolError> {
+                self.captures.fetch_add(1, Ordering::Relaxed);
+                Ok(Observation {
+                    evidence: Evidence {
+                        observation_hash: "1".repeat(64),
+                        target_fingerprint_hash: None,
+                        display_geometry_hash: "0".repeat(64),
+                        observed_at_ms: now_ms(),
+                    },
+                    element: None,
+                    state: serde_json::Value::Null,
+                })
+            }
+
+            fn resolve(&self, target: &TargetRef) -> Result<ResolvedTarget, ProtocolError> {
+                Ok(match target {
+                    TargetRef::None => ResolvedTarget::None,
+                    _ => ResolvedTarget::IphoneCoordinates(target.clone()),
+                })
+            }
+
+            fn dispatch(
+                &self,
+                _: &Action,
+                _: &ResolvedTarget,
+                _: &VerificationPolicy,
+                token: &CancellationToken,
+                _: i64,
+            ) -> Result<DispatchReceipt, DispatchError> {
+                self.dispatches.fetch_add(1, Ordering::Relaxed);
+                if self.cancel_at_dispatch {
+                    token.cancel();
+                }
+                Ok(DispatchReceipt {
+                    backend: self.backend.into(),
+                    fallback_chain: vec![],
+                })
+            }
+        }
+
+        fn execute(
+            backend: &'static str,
+            action: Action,
+            cancel: bool,
+        ) -> Result<Terminal, ProtocolError> {
+            let mut request = mock_action_request();
+            request.action_version = PROTOCOL_VERSION;
+            request.target_version = PROTOCOL_VERSION;
+            request.verification_version = PROTOCOL_VERSION;
+            request.deadline_at_ms = now_ms() + 15_000;
+            if matches!(action, Action::Hotkey { .. }) {
+                request.target = TargetRef::Coordinates {
+                    x: 1,
+                    y: 1,
+                    display_id: "main".into(),
+                    snapshot_id: "iphone-1".into(),
+                    display_geometry_hash: "0".repeat(64),
+                    snapshot_content_hash: "1".repeat(64),
+                };
+            }
+            request.action = action;
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let hash = normalized_action_hash(&request)?;
+            let grant = &mut request.authority.grant;
+            grant.expires_at_ms = request.deadline_at_ms;
+            grant.action_hash = hash;
+            request.authority.signature =
+                hex::encode(key.sign(&canonical_authority_bytes(grant)?).to_bytes());
+            let authority = Ed25519AuthorityVerifier::new([(
+                grant.issuer.clone(),
+                grant.key_id.clone(),
+                grant.policy_generation.clone(),
+                key.verifying_key(),
+            )])?;
+            let directory = tempfile::tempdir()?;
+            let engine = Engine::new(
+                Probe {
+                    backend,
+                    cancel_at_dispatch: cancel,
+                    captures: Default::default(),
+                    dispatches: Default::default(),
+                },
+                directory.path().join("ledger.jsonl"),
+                authority,
+            );
+            let report = engine.execute(&request, &CancellationToken::default())?;
+            let AckState::Terminal { terminal } =
+                report.acknowledgements.last().unwrap().state.clone()
+            else {
+                panic!("missing terminal")
+            };
+            let replay = engine.execute(&request, &CancellationToken::default())?;
+            assert!(replay.acknowledgements[0].replayed);
+            assert_eq!(engine.executor.dispatches.load(Ordering::Relaxed), 1);
+            let captures = engine.executor.captures.load(Ordering::Relaxed);
+            if let Terminal::Succeeded { receipt } | Terminal::OutcomeUnknown { receipt, .. } =
+                &*terminal
+            {
+                assert_eq!(
+                    captures,
+                    usize::from(receipt.before.is_some()) + usize::from(receipt.after.is_some())
+                );
+            }
+            Ok(*terminal)
+        }
+
+        fn launch() -> Action {
+            Action::Application {
+                operation: ApplicationOperation::Launch,
+                name: "example.app".into(),
+            }
+        }
+
+        #[test]
+        fn signed_launch_and_open_skip_only_phone_captures() {
+            let open = Action::Open {
+                target: "https://example.org".into(),
+                app: Some("example.app".into()),
+                no_focus: false,
+            };
+            for action in [launch(), open] {
+                let Terminal::Succeeded { receipt } = execute(PHONE, action, false).unwrap() else {
+                    panic!()
+                };
+                assert_eq!(receipt.effect, Effect::ExecutedUnverified);
+                assert!(receipt.before.is_none() && receipt.after.is_none());
+            }
+            let Terminal::Succeeded { receipt } = execute("other", launch(), false).unwrap() else {
+                panic!()
+            };
+            assert!(receipt.before.is_some() && receipt.after.is_some());
+        }
+
+        #[test]
+        fn cancelled_launch_after_dispatch_remains_unknown() {
+            let Terminal::OutcomeUnknown { receipt, .. } = execute(PHONE, launch(), true).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(receipt.effect, Effect::Unknown);
+            assert!(receipt.before.is_none() && receipt.after.is_none());
+        }
+
+        #[test]
+        fn coordinate_shortcut_is_phone_only_and_still_observed() {
+            let chord = |letter: &str| Action::Hotkey {
+                keys: vec!["command".into(), letter.into()],
+            };
+            let Terminal::Succeeded { receipt } = execute(PHONE, chord("l"), false).unwrap() else {
+                panic!()
+            };
+            assert!(receipt.before.is_some() && receipt.after.is_some());
+            for (backend, letter) in [("other", "l"), (PHONE, "q")] {
+                assert!(matches!(
+                    execute(backend, chord(letter), false),
+                    Err(ProtocolError::InvalidRequest(_))
+                ));
+            }
+        }
+    }
+
     #[test]
     fn test_normalized_action_hash_consistency() {
         let request = mock_action_request();
@@ -10018,7 +10254,7 @@ mod tests {
                 &VerificationPolicy::TargetValueHash {
                     sha256: "4".repeat(64),
                 },
-                &before,
+                Some(&before),
                 Some(&after),
                 Some(&"1".repeat(64)),
             )
@@ -10032,7 +10268,7 @@ mod tests {
                 &VerificationPolicy::TargetValueHash {
                     sha256: "4".repeat(64),
                 },
-                &before,
+                Some(&before),
                 Some(&replaced),
                 Some(&"1".repeat(64)),
             )

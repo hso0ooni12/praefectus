@@ -12,12 +12,14 @@ use crate::iphone_transport::{
     RemotePairingClient, RpPairingFile, RpPairingSocket, connect_tls_psk_tunnel_native,
 };
 use idevice::ReadWrite;
+use idevice::core_device::CoreDeviceServiceClient;
 use idevice::core_device::{
     AppServiceClient, ButtonState, CallInfoBlob, DisplayServiceClient, ImageFormat,
     IndigoHidClient, KeyboardUsage, MainKeyboardService, PasteboardServiceClient,
     ScreenCaptureServiceClient, UniversalHidServiceClient, build_screen_audio_offer,
     build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters,
 };
+use idevice::provider::RsdProvider;
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::{adapter::Adapter, handle::AdapterHandle};
 use serde::Serialize;
@@ -689,6 +691,27 @@ fn validate_action_frame(
     validate_fence(record, live, target)
 }
 
+// idevice's launch_application does not expose LaunchOptions.payloadURL.
+fn link_request(bundle: &str, url: &str) -> Result<plist::Dictionary, ProtocolError> {
+    use plist_macro::{plist, plist_to_xml_bytes};
+    plist!({
+        "applicationSpecifier": {"bundleIdentifier": {"_0": bundle}},
+        "options": {
+            "arguments": plist::Value::Array(Vec::new()),
+            "environmentVariables": {},
+            "standardIOUsesPseudoterminals": true,
+            "startStopped": false,
+            "terminateExisting": false,
+            "activates": true,
+            "user": {"active": true},
+            "payloadURL": {"relative": url},
+            "platformSpecificOptions": plist::Value::Data(plist_to_xml_bytes(&plist::Dictionary::new())),
+        },
+        "standardIOIdentifiers": {},
+    })
+    .into_dictionary().ok_or_else(service_error)
+}
+
 impl Executor for IphoneExecutor {
     fn capabilities(&self) -> Result<Capabilities, ProtocolError> {
         let mut actions = if global_input_allowed() {
@@ -704,6 +727,7 @@ impl Executor for IphoneExecutor {
             && global_input_allowed()
         {
             actions.push("application".into());
+            actions.push("open".into());
         }
         let geometry = self
             .0
@@ -820,6 +844,42 @@ impl Executor for IphoneExecutor {
         let mut fallback_chain = Vec::new();
         let result = self.run(cancellation, deadline, async |device| {
             validate_action(action, self.session().has_pasteboard())?;
+            if let (
+                Action::Open {
+                    target: url,
+                    app: Some(bundle),
+                    ..
+                },
+                ResolvedTarget::None,
+            ) = (action, target)
+            {
+                let service = device
+                    .rsd
+                    .services
+                    .get("com.apple.coredevice.appservice")
+                    .ok_or_else(service_error)?;
+                let stream = device
+                    .adapter
+                    .connect_to_service_port(service.port)
+                    .await
+                    .map_err(|_| service_error())?;
+                let mut app = CoreDeviceServiceClient::new(stream)
+                    .await
+                    .map_err(|_| service_error())?;
+                let input = link_request(bundle, url)?;
+                check_protocol_boundary(cancellation, deadline)?;
+                started = true;
+                let reply = app
+                    .invoke_with_plist("com.apple.coredevice.feature.launchapplication", input)
+                    .await
+                    .map_err(|_| service_error())?;
+                reply
+                    .as_dictionary()
+                    .and_then(|d| d.get("processToken"))
+                    .and_then(plist::Value::as_dictionary)
+                    .ok_or_else(service_error)?;
+                return Ok(());
+            }
             if let (Action::Application { name, .. }, ResolvedTarget::None) = (action, target) {
                 let mut app: AppServiceClient<Wire> = device
                     .rsd
@@ -904,6 +964,14 @@ fn direct_text(action: &Action) -> bool {
         if text.len() <= 128 && text.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b' ' | b'.' | b'-' | b'/')))
 }
 
+fn valid_bundle(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
 fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), ProtocolError> {
     let valid = match action {
         Action::Click {
@@ -932,12 +1000,28 @@ fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), Protocol
         Action::Application {
             operation: ApplicationOperation::Launch,
             name,
+        } => valid_bundle(name),
+        Action::Open {
+            target,
+            app: Some(bundle),
+            no_focus: false,
         } => {
-            !name.is_empty()
-                && name.len() <= 255
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            valid_bundle(bundle)
+                && !target.contains(['\\', '\r', '\n', '\0', ' '])
+                && target.split_once("://").is_some_and(|(scheme, rest)| {
+                    scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && scheme
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+                        && !matches!(
+                            scheme.to_ascii_lowercase().as_str(),
+                            "file" | "javascript" | "data"
+                        )
+                        && rest
+                            .split(['/', '?', '#'])
+                            .next()
+                            .is_some_and(|host| !host.is_empty() && !host.contains('@'))
+                })
         }
         _ => false,
     };
@@ -1271,6 +1355,37 @@ async fn keyboard(device: &mut Device, usages: &[u16]) -> Result<(), ProtocolErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_require_an_app_and_preserve_the_destination() {
+        let url = "https://example.org/A?x=1&y=2#part";
+        let bundle = "com.apple.mobilesafari";
+        let open = |target: &str, app: Option<String>| Action::Open {
+            target: target.into(),
+            app,
+            no_focus: false,
+        };
+        assert!(validate_action(&open(url, None), false).is_err());
+        for invalid in [
+            "file:///tmp/a",
+            "data://host",
+            "javascript://a",
+            "https://u:p@example.org",
+            "no scheme",
+        ] {
+            assert!(validate_action(&open(invalid, Some(bundle.into())), false).is_err());
+        }
+        for link in [url, "maps://search?q=test"] {
+            assert!(validate_action(&open(link, Some(bundle.into())), false).is_ok());
+            let request = link_request(bundle, link).unwrap();
+            let options = request["options"].as_dictionary().unwrap();
+            assert_eq!(
+                options["payloadURL"].as_dictionary().unwrap()["relative"].as_string(),
+                Some(link)
+            );
+            assert_eq!(options["terminateExisting"].as_boolean(), Some(false));
+        }
+    }
 
     #[test]
     fn launch_catalog_excludes_hidden_internal_and_clip_entries() {
