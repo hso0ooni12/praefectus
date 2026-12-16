@@ -34,6 +34,9 @@ static STAGE: AtomicU8 = AtomicU8::new(0);
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    ValidatePairing {
+        pairing_plist: String,
+    },
     PrepareImage {
         port: u16,
         pairing_plist: String,
@@ -130,6 +133,11 @@ fn prepare(
 }
 
 fn call(command: Command) -> Result<Value, ()> {
+    // Validation must not acquire operation locks, reset cancellation or contact a device.
+    if let Command::ValidatePairing { pairing_plist } = &command {
+        IphoneConfig::on_phone(49152, pairing_plist.as_bytes()).map_err(|_| ())?;
+        return Ok(json!({}));
+    }
     let mut host = HOST.lock().map_err(|_| ())?;
     let token = CANCELLATION
         .get_or_init(Mutex::default)
@@ -137,6 +145,9 @@ fn call(command: Command) -> Result<Value, ()> {
         .map_err(|_| ())?
         .clone();
     match command {
+        Command::ValidatePairing { .. } => {
+            unreachable!("validation returns before operation locks")
+        }
         Command::PrepareImage {
             port,
             pairing_plist,
@@ -398,6 +409,96 @@ pub fn phone_stage() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pairing_fixture() -> String {
+        use praefectus::iphone_transport::{PeerIdentity, RpPairingFile};
+        let mut record = RpPairingFile::generate("config-test");
+        record.peer_identity = Some(PeerIdentity {
+            identifier: b"usb-pinned-device".to_vec(),
+            public_key: SigningKey::from_bytes(&[31; 32]).verifying_key(),
+        });
+        String::from_utf8(record.to_bytes()).unwrap()
+    }
+
+    fn replace_pairing_field(xml: &str, key: &str, value: &str) -> String {
+        let key_end =
+            xml.find(&format!("<key>{key}</key>")).unwrap() + format!("<key>{key}</key>").len();
+        let start = key_end + xml[key_end..].find('<').unwrap();
+        let end = start + xml[start..].find("</data>").unwrap() + "</data>".len();
+        format!("{}{value}{}", &xml[..start], &xml[end..])
+    }
+
+    fn validate_pairing(xml: &str) -> Value {
+        serde_json::from_slice(&phone_call(
+            json!({"command":"validate_pairing", "pairing_plist":xml})
+                .to_string()
+                .into_bytes(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn pairing_validation_accepts_fixture_without_host_or_device_effects() {
+        // Holding every operation lock proves validation cannot enter any host/device path.
+        let host = HOST.lock().unwrap();
+        let pairing = PAIRING.lock().unwrap();
+        let image = IMAGE.lock().unwrap();
+        let token = CANCELLATION.get_or_init(Mutex::default).lock().unwrap();
+        let cancelled = token.is_cancelled();
+        let stage = phone_stage();
+        let response = validate_pairing(&pairing_fixture());
+        assert_eq!(response, json!({"ok":true,"data":{}}));
+        assert_eq!(validate_pairing("not a plist")["ok"], false);
+        assert!(host.is_none() && pairing.is_none() && image.is_none());
+        assert_eq!(token.is_cancelled(), cancelled);
+        assert_eq!(phone_stage(), stage);
+    }
+
+    #[test]
+    fn pairing_validation_rejects_malformed_weak_and_mismatched_keys() {
+        let fixture = pairing_fixture();
+        for (key, value) in [
+            ("peer_identifier", "<integer>1</integer>"),
+            ("peer_public_key", "<true/>"),
+            ("peer_public_key", "<data>AA==</data>"),
+            (
+                "peer_public_key",
+                "<data>AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</data>",
+            ),
+            (
+                "public_key",
+                "<data>AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</data>",
+            ),
+        ] {
+            assert_eq!(
+                validate_pairing(&replace_pairing_field(&fixture, key, value))["ok"],
+                false
+            );
+        }
+        assert_eq!(validate_pairing("not a plist")["ok"], false);
+        let record =
+            praefectus::iphone_transport::RpPairingFile::from_bytes(fixture.as_bytes()).unwrap();
+        let mut mismatched = record.clone();
+        mismatched.e_public_key = SigningKey::from_bytes(&[42; 32]).verifying_key();
+        let mut self_peer = record.clone();
+        self_peer.peer_identity.as_mut().unwrap().public_key = record.e_public_key;
+        let mut missing_peer = record;
+        missing_peer.peer_identity = None;
+        for invalid in [mismatched, self_peer, missing_peer] {
+            assert_eq!(
+                validate_pairing(&String::from_utf8(invalid.to_bytes()).unwrap())["ok"],
+                false
+            );
+        }
+    }
+
+    #[test]
+    fn pairing_validation_checks_exact_final_xml_size() {
+        let fixture = pairing_fixture();
+        let at_limit = format!("{}{}", fixture, " ".repeat(65536 - fixture.len()));
+        assert_eq!(validate_pairing(&at_limit)["ok"], true);
+        assert_eq!(validate_pairing(&(at_limit + " "))["ok"], false);
+    }
 
     #[test]
     fn stop_cancels_in_flight_work_without_reviving_it_on_restart() {
