@@ -255,6 +255,8 @@ struct Device {
     allow_dynamic_input: bool,
     last: Option<CoordinateObservation>,
     media: Option<Media>,
+    media_failed_at: Option<std::time::Instant>,
+    jpeg_unavailable: bool,
     input: Option<IndigoInput>,
     broken: bool,
     _pairing: RemotePairingClient<RpPairingSocket<tokio::net::TcpStream>>,
@@ -492,6 +494,8 @@ impl IphoneExecutor {
                     allow_dynamic_input,
                     last: None,
                     media: None,
+                    media_failed_at: None,
+                    jpeg_unavailable: false,
                     input: None,
                     broken: false,
                     _pairing: pairing,
@@ -609,6 +613,8 @@ impl IphoneExecutor {
             if device.display != display {
                 device.last = None;
                 device.media = None;
+                device.media_failed_at = None;
+                device.jpeg_unavailable = false;
                 device.input = None;
                 device.changed_at = std::time::Instant::now();
                 device.display = display;
@@ -648,6 +654,7 @@ impl IphoneExecutor {
             };
             let (png, coordinates) = match preview {
                 Some(frame) => frame,
+                None if allow_video && device.allow_dynamic_input => capture_live(device).await?,
                 None => capture(device).await?,
             };
             device.last = Some(coordinates.clone());
@@ -762,6 +769,33 @@ async fn bounded<T>(
     }
 }
 
+async fn capture_live(
+    device: &mut Device,
+) -> Result<(Vec<u8>, CoordinateObservation), ProtocolError> {
+    #[cfg(target_os = "ios")]
+    if !device.jpeg_unavailable {
+        let display = device.display.as_ref().map(|(id, _)| id.as_str());
+        if let Ok(bytes) = device
+            .capture
+            .take_screenshot(display, ImageFormat::Jpeg)
+            .await
+        {
+            if let Some((width, height)) = video::jpeg_size(&bytes) {
+                let hash = hash_bytes(&bytes);
+                let screen = screen_with_geometry(bytes, &device.rsd.uuid, width, height, hash)?;
+                return bind_display(device, screen);
+            }
+            device.jpeg_unavailable = true;
+            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                let screen = screen_from_png(bytes, &device.rsd.uuid)?;
+                return bind_display(device, screen);
+            }
+        }
+        device.jpeg_unavailable = true;
+    }
+    capture(device).await
+}
+
 async fn capture(device: &mut Device) -> Result<(Vec<u8>, CoordinateObservation), ProtocolError> {
     let display = device.display.as_ref().map(|(id, _)| id.as_str());
     let png = device
@@ -769,7 +803,14 @@ async fn capture(device: &mut Device) -> Result<(Vec<u8>, CoordinateObservation)
         .take_screenshot(display, ImageFormat::Png)
         .await
         .map_err(|_| service_error())?;
-    let mut screen = screen_from_png(png, &device.rsd.uuid)?;
+    let screen = screen_from_png(png, &device.rsd.uuid)?;
+    bind_display(device, screen)
+}
+
+fn bind_display(
+    device: &mut Device,
+    mut screen: IphoneScreen,
+) -> Result<(Vec<u8>, CoordinateObservation), ProtocolError> {
     if let Some(route) = &device.display {
         let geometry = &mut screen.coordinates.display_geometry_hash;
         *geometry = hash_serializable(&(&*geometry, route))?;
@@ -786,6 +827,16 @@ async fn capture(device: &mut Device) -> Result<(Vec<u8>, CoordinateObservation)
 
 fn screen_from_png(png: Vec<u8>, device_identity: &str) -> Result<IphoneScreen, ProtocolError> {
     let (width, height, content) = image_fence(&png)?;
+    screen_with_geometry(png, device_identity, width, height, content)
+}
+
+fn screen_with_geometry(
+    png: Vec<u8>,
+    device_identity: &str,
+    width: i64,
+    height: i64,
+    content: String,
+) -> Result<IphoneScreen, ProtocolError> {
     let displays = vec![DisplayGeometry {
         display_id: DISPLAY.into(),
         x: 0,
@@ -1129,7 +1180,15 @@ impl Executor for IphoneExecutor {
             }
             // Stream negotiation itself is an externally visible device effect.
             check_protocol_boundary(cancellation, deadline)?;
-            if device
+            let fallback_allowed =
+                is_home(action) || dynamic_input(action, device.allow_dynamic_input);
+            if fallback_allowed
+                && device
+                    .media_failed_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+            {
+                fallback_chain.push("iphone_hid_without_stream".into());
+            } else if device
                 .media
                 .as_ref()
                 .is_none_or(|media| media.video.is_finished())
@@ -1144,11 +1203,11 @@ impl Executor for IphoneExecutor {
                     Ok(media) => {
                         // Starting video rematches the input devices.
                         device.input = None;
+                        device.media_failed_at = None;
                         device.media = Some(media);
                     }
-                    Err(_)
-                        if is_home(action) || dynamic_input(action, device.allow_dynamic_input) =>
-                    {
+                    Err(_) if fallback_allowed => {
+                        device.media_failed_at = Some(std::time::Instant::now());
                         fallback_chain.push("iphone_hid_without_stream".into());
                     }
                     Err(error) => return Err(error),
@@ -1503,7 +1562,12 @@ async fn perform(
         device.input = Some(IndigoInput::new(client));
     }
     let record = device.last.clone().ok_or_else(stale)?;
-    let (_, live) = capture(device).await?;
+    let (_, live) =
+        if dynamic_input(action, device.allow_dynamic_input) && device.controls.is_some() {
+            capture_live(device).await?
+        } else {
+            capture(device).await?
+        };
     let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
     let Some(mut touch) = touch else {
         check_protocol_boundary(cancellation, deadline)?;
