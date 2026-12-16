@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::VerifyingKey;
-use praefectus::iphone::{IphoneConfig, IphoneExecutor};
+use praefectus::iphone::{IphoneConfig, IphoneExecutor, IphonePairing, PairingUpdate};
 use praefectus::{
     Action, ActionRequest, AuthorityGrant, CancellationToken, Ed25519AuthorityVerifier, Engine,
     Executor, InteractionMode, PROTOCOL_VERSION, SafetyClass, SignedAuthority, TargetRef,
@@ -24,12 +24,20 @@ struct Host {
     session_id: String,
 }
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
+static PAIRING: Mutex<Option<IphonePairing>> = Mutex::new(None);
 static CANCELLATION: OnceLock<Mutex<CancellationToken>> = OnceLock::new();
 static STAGE: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    StartPairing,
+    PollPairing {
+        identifier: String,
+    },
+    CancelPairing {
+        identifier: String,
+    },
     Connect {
         port: u16,
         pairing_plist: String,
@@ -39,6 +47,7 @@ enum Command {
         allow_dynamic_input: bool,
     },
     Disconnect,
+    Displays,
     Observe {
         display: Option<(String, i64)>,
         live_video: Option<bool>,
@@ -116,6 +125,47 @@ fn call(command: Command) -> Result<Value, ()> {
         .map_err(|_| ())?
         .clone();
     match command {
+        Command::StartPairing => {
+            let mut slot = PAIRING.lock().map_err(|_| ())?;
+            if host.is_some() || slot.is_some() {
+                return Err(());
+            }
+            let pairing = IphonePairing::start().map_err(|_| ())?;
+            let txt: std::collections::BTreeMap<_, _> =
+                pairing.txt.iter().map(|(k, v)| (k, v)).collect();
+            let data = json!({"identifier":pairing.identifier,"port":pairing.port,"txt":txt});
+            *slot = Some(pairing);
+            Ok(data)
+        }
+        Command::CancelPairing { identifier } => {
+            let mut slot = PAIRING.lock().map_err(|_| ())?;
+            if slot
+                .as_ref()
+                .is_some_and(|attempt| attempt.identifier == identifier)
+            {
+                *slot = None;
+            }
+            Ok(json!({}))
+        }
+        Command::PollPairing { identifier } => {
+            let mut slot = PAIRING.lock().map_err(|_| ())?;
+            let attempt = slot
+                .as_ref()
+                .filter(|attempt| attempt.identifier == identifier)
+                .ok_or(())?;
+            match attempt.poll() {
+                Ok(None) => Ok(json!({})),
+                Ok(Some(PairingUpdate::Code(pin))) => Ok(json!({"pin":pin})),
+                Ok(Some(PairingUpdate::Paired(bytes))) => {
+                    *slot = None;
+                    Ok(json!({"record":hex::encode(bytes)}))
+                }
+                Err(_) => {
+                    *slot = None;
+                    Err(())
+                }
+            }
+        }
         Command::Connect {
             port,
             pairing_plist,
@@ -124,6 +174,7 @@ fn call(command: Command) -> Result<Value, ()> {
             allow_dynamic_input,
         } => {
             // A reconnect discards all old observations and the previous session.
+            *PAIRING.lock().map_err(|_| ())? = None;
             *host = None;
             if !directory.is_absolute() || !directory.is_dir() {
                 return Err(());
@@ -175,6 +226,9 @@ fn call(command: Command) -> Result<Value, ()> {
                 return Err(());
             }
             match command {
+                Command::Displays => Ok(
+                    json!({"displays":host.executor.integrated_displays(&token, now() + 1500).map_err(|_| ())?}),
+                ),
                 Command::Observe {
                     display,
                     live_video,
@@ -303,6 +357,32 @@ pub unsafe extern "C" fn praefectus_iphone_free(output: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_cancellation_only_applies_to_the_originating_attempt() {
+        let first = call(Command::StartPairing).unwrap();
+        let identifier = first["identifier"].as_str().unwrap().to_owned();
+        assert!(call(Command::StartPairing).is_err());
+        call(Command::CancelPairing {
+            identifier: identifier.clone(),
+        })
+        .unwrap();
+        let second = call(Command::StartPairing).unwrap();
+        call(Command::CancelPairing {
+            identifier: identifier.clone(),
+        })
+        .unwrap();
+        assert!(call(Command::PollPairing { identifier }).is_err());
+        let identifier = second["identifier"].as_str().unwrap().to_owned();
+        assert_eq!(
+            call(Command::PollPairing {
+                identifier: identifier.clone()
+            })
+            .unwrap(),
+            json!({})
+        );
+        call(Command::CancelPairing { identifier }).unwrap();
+    }
     use ed25519_dalek::{Signer, SigningKey};
     use praefectus::AuthorityVerifier;
 

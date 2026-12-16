@@ -30,6 +30,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod ax;
+mod displays;
+mod pairing;
+pub use pairing::{IphonePairing, PairingUpdate};
 #[cfg(all(unix, not(target_os = "ios")))]
 mod usb;
 #[cfg(any(target_os = "ios", test))]

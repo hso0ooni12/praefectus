@@ -14,6 +14,12 @@ For experimental live observations, include `live_video` in `observe`. Both valu
 
 Use `live_video: true` with dynamic input to allow a recent, same-size JPEG from the active display stream. Check `video` in the result, since the same file path can contain either JPEG or PNG. Use `false` for a PNG before a drag. Omit the field for the original PNG-only response. The executor still checks the display before input.
 
+### Experimental pairing on iOS 27
+
+With the host disconnected, call `start_pairing` only at the owner's request. Publish the returned `identifier`, `port` and `txt` as a local-only `_remotepairing-pairable-host._tcp` service. The listener rejects connections from other devices. Poll `poll_pairing` with the same `identifier` until it returns a `pin` for the owner to enter in Developer Mode settings, then continue polling for `record` (hex-encoded XML). Store the record in device-only Keychain. Never log either response.
+
+Withdraw the advertisement and call `cancel_pairing` with that identifier on dismissal, lock or expiration. Each attempt expires after 90 seconds. No automatic fallback runs on failed verification. Pairing does not install a developer image. After connection, `displays` returns integrated display routes when advertised or an empty list otherwise. Neither flow has been verified on physical iOS 27 hardware.
+
 ## Check the host without a phone
 
 Use a repository checkout on an Apple Silicon Mac with full Xcode, an installed iPhone simulator running iOS 18 or later, and rustup. Run all commands from the repository root. The [build script](build.sh) adds the Rust target, builds the Rust library, and builds an unsigned Debug app. It does not install or upload the app.

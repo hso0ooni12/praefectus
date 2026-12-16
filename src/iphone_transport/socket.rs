@@ -79,6 +79,21 @@ impl<R: ReadWrite> RpPairingSocket<R> {
         self.inner.flush().await?;
         Ok(())
     }
+
+    pub(super) async fn recv_frame(&mut self) -> Result<serde_json::Value, IdeviceError> {
+        let mut magic = [0; RPPAIRING_MAGIC.len()];
+        self.inner.read_exact(&mut magic).await?;
+        if magic != RPPAIRING_MAGIC {
+            return Err(IdeviceError::UnexpectedResponse(
+                "invalid RPPairing frame".into(),
+            ));
+        }
+        let len = self.inner.read_u16().await?;
+        let mut bytes = vec![0; usize::from(len)];
+        self.inner.read_exact(&mut bytes).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| IdeviceError::UnexpectedResponse("invalid RPPairing JSON".into()))
+    }
 }
 
 impl<R: ReadWrite> RpPairingSocketProvider for RpPairingSocket<R> {
@@ -120,24 +135,7 @@ impl<R: ReadWrite> RpPairingSocketProvider for RpPairingSocket<R> {
         &'a mut self,
     ) -> Pin<Box<dyn Future<Output = Result<plist::Value, IdeviceError>> + Send + 'a>> {
         Box::pin(async move {
-            let mut magic = vec![0u8; RPPAIRING_MAGIC.len()];
-            self.inner.read_exact(&mut magic).await?;
-            if magic != RPPAIRING_MAGIC {
-                return Err(IdeviceError::UnexpectedResponse(
-                    "invalid RPPairing frame".into(),
-                ));
-            }
-
-            let mut packet_len_bytes = [0u8; 2];
-            self.inner.read_exact(&mut packet_len_bytes).await?;
-            let packet_len = u16::from_be_bytes(packet_len_bytes);
-
-            let mut value = vec![0u8; packet_len as usize];
-            self.inner.read_exact(&mut value).await?;
-
-            debug!("recv_rppairing: {packet_len} json bytes");
-
-            let value: serde_json::Value = serde_json::from_slice(&value)?;
+            let value = self.recv_frame().await?;
 
             // Try plain first, then return the whole message dict for encrypted
             if let Some(v) = value

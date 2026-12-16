@@ -21,6 +21,7 @@ use tracing::{debug, warn};
 pub mod errors;
 mod opack;
 mod peer_device;
+mod responder;
 mod rp_pairing_file;
 mod socket;
 pub mod tls_psk;
@@ -30,6 +31,7 @@ mod verify;
 
 // export
 pub use peer_device::{PeerDevice, compute_auth_tag};
+pub(crate) use responder::{PairableHostInfo, accept_pairing};
 pub use rp_pairing_file::{PeerIdentity, RpPairingFile};
 pub use socket::{RpPairingSocket, RpPairingSocketProvider};
 pub use tunnel::{CdTunnel, TunnelInfo, connect_tls_psk_tunnel_native};

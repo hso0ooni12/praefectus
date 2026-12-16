@@ -20,10 +20,21 @@ pub(super) fn require_state(entries: &[TLV8Entry], state: u8) -> Result<(), Idev
     Ok(())
 }
 
-/// Only the trusted-USB setup caller may pin this self-signed identity.
+/// The trusted USB initiator authenticates the accessory in M6.
 pub(super) fn setup_identity(
     entries: &[TLV8Entry],
     shared: &[u8],
+) -> Result<PeerIdentity, IdeviceError> {
+    let mut material = [0; 32];
+    Hkdf::<Sha512>::new(Some(b"Pair-Setup-Accessory-Sign-Salt"), shared)
+        .expand(b"Pair-Setup-Accessory-Sign-Info", &mut material)
+        .map_err(|_| rejected())?;
+    verify_identity(entries, material)
+}
+
+pub(super) fn verify_identity(
+    entries: &[TLV8Entry],
+    material: [u8; 32],
 ) -> Result<PeerIdentity, IdeviceError> {
     let identifier = component(entries, T::Identifier);
     if identifier.is_empty() || identifier.len() > 256 {
@@ -36,10 +47,6 @@ pub(super) fn setup_identity(
     if public_key.is_weak() {
         return Err(rejected());
     }
-    let mut material = [0; 32];
-    Hkdf::<Sha512>::new(Some(b"Pair-Setup-Accessory-Sign-Salt"), shared)
-        .expand(b"Pair-Setup-Accessory-Sign-Info", &mut material)
-        .map_err(|_| rejected())?;
     let mut transcript = material.to_vec();
     transcript.extend_from_slice(&identifier);
     transcript.extend_from_slice(&key);

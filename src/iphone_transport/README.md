@@ -8,7 +8,7 @@ The upstream RemotePairing feature unnecessarily depends on vulnerable RSA 0.9
 solely for randomness and signing-trait reexports. This import uses `rand_core`
 and `ed25519_dalek::Signer` directly. RSA is neither used nor resolved.
 
-The import omits the unused responder, USB wrapper, and OpenSSL helper. Paths
+The baseline import omits the responder, USB wrapper, and OpenSSL helper. Paths
 point to public idevice APIs. Pairing errors map to a fixed nonsensitive upstream
 error. The tunnel result locally owns its stream because the upstream result's
 constructor is private. TLS now requires server Finished verification, retains
@@ -31,6 +31,14 @@ wire fields. Host-only records fail closed; no network setup fallback exists.
 The public iPhone setup PIN is not an authentication credential. The one-time
 USB caller must trust the local host/mux daemon and physically selected device.
 Subsequent sessions use fresh contributory X25519 exchanges and the pinned key.
+
+`responder.rs` is separately adapted from `jkcoxson/idevice` revision
+`49e95846aede47a819177fcd51fcfbf92f1087a1` under the same MIT license.
+In explicit iOS 27 device-initiated setup, the computer displays a fresh PIN
+and the phone acts as controller. The responder verifies the controller's M5
+signature against the SRP session and checks the account identifier before
+returning M6. It pins the verified identity and device altIRK only after the
+write succeeds. Pair-Verify never falls back to this flow.
 
 CBC record authentication checks all possible padding lengths and their MACs
 using `subtle` constant-time comparisons. Its work depends on public record

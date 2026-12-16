@@ -1,8 +1,8 @@
 diff --git a/src/iphone_transport/mod.rs b/src/iphone_transport/mod.rs
-index 88d0dde..c2cd8cd 100644
+index 88d0dde..e36fc75 100644
 --- a/src/iphone_transport/mod.rs
 +++ b/src/iphone_transport/mod.rs
-@@ -8,18 +8,15 @@ use chacha20poly1305::{
+@@ -8,36 +8,42 @@ use chacha20poly1305::{
      ChaCha20Poly1305, Key, KeyInit, Nonce,
      aead::{Aead, Payload},
  };
@@ -21,7 +21,10 @@ index 88d0dde..c2cd8cd 100644
 
  pub mod errors;
  mod opack;
-@@ -29,15 +26,22 @@ mod socket;
+ mod peer_device;
++mod responder;
+ mod rp_pairing_file;
+ mod socket;
  pub mod tls_psk;
  mod tlv;
  pub mod tunnel;
@@ -30,6 +33,7 @@ index 88d0dde..c2cd8cd 100644
  // export
  pub use peer_device::{PeerDevice, compute_auth_tag};
 -pub use rp_pairing_file::RpPairingFile;
++pub(crate) use responder::{PairableHostInfo, accept_pairing};
 +pub use rp_pairing_file::{PeerIdentity, RpPairingFile};
  pub use socket::{RpPairingSocket, RpPairingSocketProvider};
  pub use tunnel::{CdTunnel, TunnelInfo, connect_tls_psk_tunnel_native};
@@ -46,7 +50,7 @@ index 88d0dde..c2cd8cd 100644
 
  pub struct RemotePairingClient<R: RpPairingSocketProvider> {
      inner: R,
-@@ -45,7 +49,7 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
+@@ -45,7 +51,7 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
      encrypted_sequence_number: u64,
      sending_host: String,
 
@@ -55,7 +59,7 @@ index 88d0dde..c2cd8cd 100644
      /// Used as PSK for the TLS tunnel and to derive per-message encryption keys.
      encryption_key: Vec<u8>,
 
-@@ -53,12 +57,12 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
+@@ -53,12 +59,12 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
      server_cipher: ChaCha20Poly1305,
 
      paired_peer_device: Option<PeerDevice>,
@@ -70,7 +74,7 @@ index 88d0dde..c2cd8cd 100644
          let initial_key = vec![0u8; 32];
          let (client_cipher, server_cipher) = Self::derive_main_ciphers(&initial_key);
 
-@@ -67,10 +71,11 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -67,10 +73,11 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
              sequence_number: 0,
              encrypted_sequence_number: 0,
              sending_host: sending_host.to_string(),
@@ -83,7 +87,7 @@ index 88d0dde..c2cd8cd 100644
          }
      }
 
-@@ -94,27 +99,16 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -94,27 +101,16 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          &self.encryption_key
      }
 
@@ -114,7 +118,7 @@ index 88d0dde..c2cd8cd 100644
      }
 
      /// Returns peer device info captured during this client's successful `pair()` flow.
-@@ -130,168 +124,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -130,168 +126,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          &mut self,
          pairing_file: &mut RpPairingFile,
      ) -> Result<(), IdeviceError> {
@@ -284,7 +288,7 @@ index 88d0dde..c2cd8cd 100644
      }
 
      pub async fn send_pair_verified_failed(&mut self) -> Result<(), IdeviceError> {
-@@ -311,50 +144,28 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -311,50 +146,28 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          Ok(())
      }
 
@@ -353,7 +357,7 @@ index 88d0dde..c2cd8cd 100644
      pub async fn pair<Fut>(
          &mut self,
          pairing_file: &mut RpPairingFile,
-@@ -363,13 +174,24 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -363,13 +176,24 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
      where
          Fut: std::future::Future<Output = String>,
      {
@@ -381,7 +385,7 @@ index 88d0dde..c2cd8cd 100644
 
          Ok(())
      }
-@@ -417,14 +239,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -417,14 +241,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
 
          let mut pin = None;
 
@@ -398,7 +402,7 @@ index 88d0dde..c2cd8cd 100644
          } else if response.get("awaitingUserConsent").is_some() {
              pin = Some("000000".to_string());
              Some(self.receive_pairing_data().await?)
-@@ -452,7 +268,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -452,7 +270,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                  ));
              }
          })?;
@@ -407,7 +411,7 @@ index 88d0dde..c2cd8cd 100644
 
          let mut salt = Vec::new();
          let mut public_key = Vec::new();
-@@ -498,6 +314,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -498,6 +316,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          public_key: &[u8],
          pin: &str,
      ) -> Result<Vec<u8>, IdeviceError> {
@@ -415,7 +419,7 @@ index 88d0dde..c2cd8cd 100644
          let client = SrpClient::<Sha512>::new(
              &G_3072, // PRIME_3072 + generator
          );
-@@ -510,14 +327,14 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -510,14 +329,14 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          let verifier = match client.process_reply(
              &a_private,
              "Pair-Setup".as_bytes(),
@@ -433,7 +437,7 @@ index 88d0dde..c2cd8cd 100644
                  return Err(RemotePairingError::SrpAuthFailed.into());
              }
          };
-@@ -562,8 +379,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -562,8 +381,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                  ));
              }
          })?;
@@ -443,7 +447,7 @@ index 88d0dde..c2cd8cd 100644
 
          let proof = match response
              .iter()
-@@ -580,8 +396,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -580,8 +398,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
 
          match verifier.verify_server(proof) {
              Ok(_) => Ok(verifier.key().to_vec()),
@@ -454,7 +458,7 @@ index 88d0dde..c2cd8cd 100644
                  Err(RemotePairingError::SrpAuthFailed.into())
              }
          }
-@@ -600,16 +416,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -600,16 +418,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          hk.expand(info, &mut setup_encryption_key)
              .expect("HKDF expand failed");
 
@@ -471,7 +475,7 @@ index 88d0dde..c2cd8cd 100644
 
          let hk = Hkdf::<Sha512>::new(Some(b"Pair-Setup-Controller-Sign-Salt"), encryption_key);
 
-@@ -672,7 +479,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -672,7 +481,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          ) {
              Ok(c) => c,
              Err(e) => {
@@ -480,7 +484,7 @@ index 88d0dde..c2cd8cd 100644
                  return Err(RemotePairingError::ChachaEncryption(e).into());
              }
          };
-@@ -715,6 +522,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -715,6 +524,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          };
 
          let tlv = tlv::deserialize_tlv8(&response)?;
@@ -488,7 +492,7 @@ index 88d0dde..c2cd8cd 100644
 
          let mut encrypted_data = Vec::new();
          for t in tlv {
-@@ -740,11 +548,10 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -740,11 +550,10 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                      aad: b"",
                  },
              )
@@ -501,7 +505,7 @@ index 88d0dde..c2cd8cd 100644
          Ok(tlv)
      }
 
-@@ -754,6 +561,9 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -754,6 +563,9 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          &mut self,
          request: plist::Value,
      ) -> Result<plist::Value, IdeviceError> {
@@ -511,7 +515,7 @@ index 88d0dde..c2cd8cd 100644
          let plaintext = serde_json::to_vec(
              &plist::to_value(&request).map_err(|e| IdeviceError::InternalError(e.to_string()))?,
          )
-@@ -843,16 +653,13 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -843,16 +655,13 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          });
 
          let response = self.send_receive_encrypted_request(request).await?;
@@ -529,7 +533,7 @@ index 88d0dde..c2cd8cd 100644
              })?;
 
          Ok(port as u16)
-@@ -899,14 +706,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -899,14 +708,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
              .and_then(|x| x.get_by("data"))
          {
              Ok(data.to_owned())
@@ -546,7 +550,7 @@ index 88d0dde..c2cd8cd 100644
          } else {
              Err(IdeviceError::UnexpectedResponse(
                  "pairing data response contained neither data nor rejection".into(),
-@@ -924,3 +725,98 @@ impl<R: RpPairingSocketProvider> std::fmt::Debug for RemotePairingClient<R> {
+@@ -924,3 +727,98 @@ impl<R: RpPairingSocketProvider> std::fmt::Debug for RemotePairingClient<R> {
              .finish()
      }
  }
@@ -795,12 +799,14 @@ index 64fa6fb..4002e50 100644
      /// Validates a `_remotepairing._tcp` mDNS `authTag`.
      ///
 diff --git a/src/iphone_transport/rp_pairing_file.rs b/src/iphone_transport/rp_pairing_file.rs
-index f6c063d..6cda9ec 100644
+index f6c063d..46e185d 100644
 --- a/src/iphone_transport/rp_pairing_file.rs
 +++ b/src/iphone_transport/rp_pairing_file.rs
-@@ -8,16 +8,24 @@ use plist::Dictionary;
+@@ -6,18 +6,25 @@ use std::path::Path;
+ use ed25519_dalek::{SigningKey, VerifyingKey};
+ use plist::Dictionary;
  use plist_macro::plist_to_xml_bytes;
- use rand_core::OsRng;
+-use rand_core::OsRng;
  use serde::de::Error;
 -use tracing::{debug, warn};
 +use tracing::warn;
@@ -824,7 +830,16 @@ index f6c063d..6cda9ec 100644
  }
 
  impl RpPairingFile {
-@@ -54,6 +62,7 @@ impl RpPairingFile {
+@@ -43,7 +50,7 @@ impl RpPairingFile {
+
+     pub fn generate(sending_host: &str) -> Self {
+         // Ed25519 private key (persistent signing key)
+-        let ed25519_private_key = SigningKey::generate(&mut OsRng);
++        let ed25519_private_key = SigningKey::generate(&mut rand::rng());
+         let ed25519_public_key = VerifyingKey::from(&ed25519_private_key);
+
+         let identifier =
+@@ -54,15 +61,17 @@ impl RpPairingFile {
              e_public_key: ed25519_public_key,
              identifier,
              alt_irk: None,
@@ -832,7 +847,10 @@ index f6c063d..6cda9ec 100644
          }
      }
 
-@@ -63,6 +72,7 @@ impl RpPairingFile {
+     pub(crate) fn recreate_signing_keys(&mut self) {
+-        let ed25519_private_key = SigningKey::generate(&mut OsRng);
++        let ed25519_private_key = SigningKey::generate(&mut rand::rng());
+         let ed25519_public_key = VerifyingKey::from(&ed25519_private_key);
          self.e_public_key = ed25519_public_key;
          self.e_private_key = ed25519_private_key;
          self.alt_irk = None;
@@ -840,7 +858,7 @@ index f6c063d..6cda9ec 100644
      }
 
      /// Serialize to XML plist bytes.
-@@ -83,13 +93,22 @@ impl RpPairingFile {
+@@ -83,13 +92,22 @@ impl RpPairingFile {
          if let Some(irk) = &self.alt_irk {
              dict.insert("alt_irk".into(), plist::Value::Data(irk.clone()));
          }
@@ -864,7 +882,7 @@ index f6c063d..6cda9ec 100644
 
          let public_key = match p
              .remove("public_key")
-@@ -138,11 +157,42 @@ impl RpPairingFile {
+@@ -138,11 +156,42 @@ impl RpPairingFile {
              }
          };
 
@@ -907,7 +925,7 @@ index f6c063d..6cda9ec 100644
          })
      }
 
-@@ -164,7 +214,48 @@ impl std::fmt::Debug for RpPairingFile {
+@@ -164,7 +213,48 @@ impl std::fmt::Debug for RpPairingFile {
          f.debug_struct("RpPairingFile")
              .field("e_public_key", &self.e_public_key)
              .field("identifier", &self.identifier)
@@ -958,7 +976,7 @@ index f6c063d..6cda9ec 100644
 +    }
 +}
 diff --git a/src/iphone_transport/socket.rs b/src/iphone_transport/socket.rs
-index 30fdd85..9f3956f 100644
+index 30fdd85..0316c3c 100644
 --- a/src/iphone_transport/socket.rs
 +++ b/src/iphone_transport/socket.rs
 @@ -2,12 +2,12 @@ use super::RPPAIRING_MAGIC;
@@ -976,7 +994,7 @@ index 30fdd85..9f3956f 100644
 
  use idevice::{IdeviceError, ReadWrite, RemoteXpcClient, xpc::XPCObject};
 
-@@ -68,10 +68,12 @@ impl<R: ReadWrite> RpPairingSocket<R> {
+@@ -68,15 +68,32 @@ impl<R: ReadWrite> RpPairingSocket<R> {
      async fn send_rppairing(&mut self, value: impl Serialize) -> Result<(), IdeviceError> {
          let value = serde_json::to_string(&value)?;
          let x = value.as_bytes();
@@ -990,30 +1008,52 @@ index 30fdd85..9f3956f 100644
          frame.extend_from_slice(x);
          self.inner.write_all(&frame).await?;
          self.inner.flush().await?;
-@@ -120,6 +122,11 @@ impl<R: ReadWrite> RpPairingSocketProvider for RpPairingSocket<R> {
+         Ok(())
+     }
++
++    pub(super) async fn recv_frame(&mut self) -> Result<serde_json::Value, IdeviceError> {
++        let mut magic = [0; RPPAIRING_MAGIC.len()];
++        self.inner.read_exact(&mut magic).await?;
++        if magic != RPPAIRING_MAGIC {
++            return Err(IdeviceError::UnexpectedResponse(
++                "invalid RPPairing frame".into(),
++            ));
++        }
++        let len = self.inner.read_u16().await?;
++        let mut bytes = vec![0; usize::from(len)];
++        self.inner.read_exact(&mut bytes).await?;
++        serde_json::from_slice(&bytes)
++            .map_err(|_| IdeviceError::UnexpectedResponse("invalid RPPairing JSON".into()))
++    }
+ }
+
+ impl<R: ReadWrite> RpPairingSocketProvider for RpPairingSocket<R> {
+@@ -118,23 +135,7 @@ impl<R: ReadWrite> RpPairingSocketProvider for RpPairingSocket<R> {
+         &'a mut self,
+     ) -> Pin<Box<dyn Future<Output = Result<plist::Value, IdeviceError>> + Send + 'a>> {
          Box::pin(async move {
-             let mut magic = vec![0u8; RPPAIRING_MAGIC.len()];
-             self.inner.read_exact(&mut magic).await?;
-+            if magic != RPPAIRING_MAGIC {
-+                return Err(IdeviceError::UnexpectedResponse(
-+                    "invalid RPPairing frame".into(),
-+                ));
-+            }
-
-             let mut packet_len_bytes = [0u8; 2];
-             self.inner.read_exact(&mut packet_len_bytes).await?;
-@@ -129,10 +136,6 @@ impl<R: ReadWrite> RpPairingSocketProvider for RpPairingSocket<R> {
-             self.inner.read_exact(&mut value).await?;
-
-             debug!("recv_rppairing: {packet_len} json bytes");
+-            let mut magic = vec![0u8; RPPAIRING_MAGIC.len()];
+-            self.inner.read_exact(&mut magic).await?;
+-
+-            let mut packet_len_bytes = [0u8; 2];
+-            self.inner.read_exact(&mut packet_len_bytes).await?;
+-            let packet_len = u16::from_be_bytes(packet_len_bytes);
+-
+-            let mut value = vec![0u8; packet_len as usize];
+-            self.inner.read_exact(&mut value).await?;
+-
+-            debug!("recv_rppairing: {packet_len} json bytes");
 -            trace!(
 -                "recv_rppairing payload: {}",
 -                String::from_utf8_lossy(&value)
 -            );
+-
+-            let value: serde_json::Value = serde_json::from_slice(&value)?;
++            let value = self.recv_frame().await?;
 
-             let value: serde_json::Value = serde_json::from_slice(&value)?;
-
-@@ -180,7 +183,7 @@ impl<R: ReadWrite> RpPairingSocketProvider for RemoteXpcClient<R> {
+             // Try plain first, then return the whole message dict for encrypted
+             if let Some(v) = value
+@@ -180,7 +181,7 @@ impl<R: ReadWrite> RpPairingSocketProvider for RemoteXpcClient<R> {
                  "sequenceNumber": seq as u64
              }
          });
@@ -1022,7 +1062,7 @@ index 30fdd85..9f3956f 100644
 
          Box::pin(async move {
              self.send_object(v, true).await?;
-@@ -213,7 +216,7 @@ impl<R: ReadWrite> RpPairingSocketProvider for RemoteXpcClient<R> {
+@@ -213,7 +214,7 @@ impl<R: ReadWrite> RpPairingSocketProvider for RemoteXpcClient<R> {
      ) -> Pin<Box<dyn Future<Output = Result<plist::Value, IdeviceError>> + Send + 'a>> {
          Box::pin(async move {
              let msg = self.recv_root().await?;
