@@ -24,12 +24,115 @@ pub(super) struct Control {
     pub y: f64,
 }
 
-type Updates = watch::Sender<Option<(Instant, Vec<Control>)>>;
+/// Coarse outcome only. Never includes device, application or element data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AxStatus {
+    Unavailable,
+    Pending,
+    Disconnected,
+    NoControls,
+    Stale,
+    GeometryMismatch,
+    Ready,
+}
+
+enum Update {
+    Waiting(AxStatus),
+    Snapshot(Instant, Vec<Control>),
+}
+
+pub(super) struct Subscription {
+    started: Instant,
+    updates: watch::Receiver<Update>,
+}
+
+const FRESH: Duration = Duration::from_millis(700);
+
+impl Subscription {
+    pub fn start(mut adapter: super::AdapterHandle, port: u16) -> Self {
+        let (tx, updates) = watch::channel(Update::Waiting(AxStatus::Pending));
+        tokio::spawn(listen(
+            async move || Some(Box::new(adapter.connect(port).await.ok()?) as Wire),
+            tx,
+        ));
+        Self {
+            started: Instant::now(),
+            updates,
+        }
+    }
+
+    // Keep a single screenshot request in flight. If the last push ages out
+    // during transfer, renew the read-only subscription, not the screenshot.
+    pub async fn during<T>(
+        slot: &mut Option<Self>,
+        changed: Instant,
+        start: impl Fn() -> Self,
+        capture: impl Future<Output = T>,
+    ) -> T {
+        // Even a newly received reply may have been queued before an input or
+        // display switch. Never carry that connection across the boundary.
+        if slot.as_ref().is_some_and(|ax| ax.started <= changed) {
+            *slot = None;
+        }
+        tokio::pin!(capture);
+        loop {
+            let ax = slot.get_or_insert_with(&start);
+            tokio::select! {
+                biased;
+                _ = ax.expired() => *slot = None,
+                frame = &mut capture => return frame,
+            }
+        }
+    }
+
+    async fn expired(&mut self) {
+        loop {
+            let expiry = match &*self.updates.borrow_and_update() {
+                Update::Snapshot(at, _) => Some(*at + FRESH),
+                Update::Waiting(_) => None,
+            };
+            if let Some(expiry) = expiry {
+                if expiry <= Instant::now()
+                    || !matches!(
+                        tokio::time::timeout_at(expiry.into(), self.updates.changed()).await,
+                        Ok(Ok(()))
+                    )
+                {
+                    return;
+                }
+            } else if self.updates.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub fn sample(&self, since: Instant, aspect: f64) -> (serde_json::Value, AxStatus) {
+        let status = if self.updates.has_changed().is_err() {
+            AxStatus::Disconnected
+        } else {
+            match &*self.updates.borrow() {
+                Update::Waiting(status) => *status,
+                Update::Snapshot(at, _) if *at <= since || at.elapsed() >= FRESH => AxStatus::Stale,
+                Update::Snapshot(_, controls) => match controls.first() {
+                    None => AxStatus::NoControls,
+                    Some(first) if (first.aspect / aspect - 1.0).abs() < 0.01 => {
+                        return (serde_json::json!(controls), AxStatus::Ready);
+                    }
+                    Some(_) => AxStatus::GeometryMismatch,
+                },
+            }
+        };
+        (serde_json::Value::Null, status)
+    }
+}
+
+type Updates = watch::Sender<Update>;
 const MAGIC: u32 = 0x1f3d5b79;
 const MAX_FRAME: usize = 4 << 20;
 const RETRY: Duration = Duration::from_millis(250);
 
-pub(super) async fn listen(mut connect: impl AsyncFnMut() -> Option<Wire>, tx: Updates) {
+async fn listen(mut connect: impl AsyncFnMut() -> Option<Wire>, tx: Updates) {
     tokio::select! {
         biased;
         _ = tx.closed() => (),
@@ -38,8 +141,8 @@ pub(super) async fn listen(mut connect: impl AsyncFnMut() -> Option<Wire>, tx: U
             loop {
                 if let Ok(Some(mut stream)) = tokio::time::timeout(Duration::from_secs(2), connect()).await {
                     subscribe(&mut stream, &tx, &mut delay).await;
-                    tx.send_replace(None);
                 }
+                tx.send_replace(Update::Waiting(AxStatus::Disconnected));
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(8));
             }
@@ -73,7 +176,14 @@ async fn subscribe(stream: &mut Wire, tx: &Updates, delay: &mut Duration) -> Opt
         &invoke(3, "clientNeedsAccessibility:", &scalar(true.into())?)?,
     )
     .await?;
-    let mut first = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+    tx.send_if_modified(|state| {
+        if matches!(state, Update::Waiting(AxStatus::Disconnected)) {
+            *state = Update::Waiting(AxStatus::Pending);
+            return true;
+        }
+        false
+    });
+    let mut first = Some(tokio::time::Instant::now() + Duration::from_secs(2));
     loop {
         let frame = match first {
             Some(deadline) => tokio::time::timeout_at(deadline, receive(stream))
@@ -82,13 +192,17 @@ async fn subscribe(stream: &mut Wire, tx: &Updates, delay: &mut Duration) -> Opt
             None => receive(stream).await?,
         };
         if frame.push {
-            let at = Instant::now();
             let controls = tree::decode(&frame.aux);
             if controls.is_some() {
                 first = None;
                 *delay = RETRY;
+            } else if first.is_none() {
+                first = Some(tokio::time::Instant::now() + Duration::from_secs(2));
             }
-            tx.send_replace(controls.map(|items| (at, items)));
+            tx.send_replace(match controls {
+                Some(items) => Update::Snapshot(frame.started, items),
+                None => Update::Waiting(AxStatus::NoControls),
+            });
         }
     }
 }
@@ -160,6 +274,7 @@ async fn send(stream: &mut Wire, bytes: &[u8]) -> Option<()> {
 }
 
 struct Frame {
+    started: Instant,
     id: u32,
     conversation: u32,
     kind: u8,
@@ -170,9 +285,12 @@ struct Frame {
 async fn receive(stream: &mut Wire) -> Option<Frame> {
     let mut body = Vec::new();
     let mut first = None;
+    let mut started = None;
     for index in 0..128 {
         let mut header = [0u32; 8];
-        for word in &mut header {
+        header[0] = stream.read_u32_le().await.ok()?;
+        started.get_or_insert_with(Instant::now);
+        for word in &mut header[1..] {
             *word = stream.read_u32_le().await.ok()?;
         }
         let [MAGIC, 32, fragments, len, id, conversation, channel, reply] = header else {
@@ -222,6 +340,7 @@ async fn receive(stream: &mut Wire) -> Option<Frame> {
         }
         let push = selector == "processDataFromRemoteDevice:";
         return Some(Frame {
+            started: started?,
             id,
             conversation,
             kind,

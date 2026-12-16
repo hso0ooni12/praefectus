@@ -292,13 +292,14 @@ fn call(command: Command) -> Result<Value, ()> {
                     live_video,
                 } => {
                     let (bytes, mut result) = if let Some(video) = live_video {
-                        let (bytes, coordinates, controls) = host
+                        let frame = host
                             .executor
-                            .observe_live(display, video, &token, now() + 15_000)
+                            .observe_live_with_status(display, video, &token, now() + 15_000)
                             .map_err(|_| ())?;
-                        let mut result = serde_json::to_value(coordinates).map_err(|_| ())?;
-                        result["controls"] = controls;
-                        (bytes, result)
+                        let mut result = serde_json::to_value(frame.coordinates).map_err(|_| ())?;
+                        result["controls"] = frame.controls;
+                        result["ax_status"] = json!(frame.ax_status);
+                        (frame.bytes, result)
                     } else {
                         let screen = host
                             .executor

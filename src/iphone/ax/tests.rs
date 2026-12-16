@@ -45,7 +45,7 @@ async fn subscription_handles_version_fragmented_push_and_invalid_update() {
     let (client, peer) = tokio::io::duplex(16384);
     let mut client = Some(Box::new(client) as Wire);
     let mut peer: Wire = Box::new(peer);
-    let (tx, mut rx) = watch::channel(None);
+    let (tx, mut rx) = watch::channel(Update::Waiting(AxStatus::Pending));
     let task = tokio::spawn(listen(async move || client.take(), tx));
     tokio::time::timeout(Duration::from_secs(3), async {
         handshake(&mut peer).await;
@@ -60,7 +60,9 @@ async fn subscription_handles_version_fragmented_push_and_invalid_update() {
         rx.changed().await.unwrap();
         {
             let snapshot = rx.borrow();
-            let items = &snapshot.as_ref().unwrap().1;
+            let Update::Snapshot(_, items) = &*snapshot else {
+                panic!("missing snapshot")
+            };
             assert_eq!(items.len(), 1);
             assert_eq!((items[0].x, items[0].y), (0.25, 0.5));
             assert_eq!(items[0].label, "Go");
@@ -73,7 +75,10 @@ async fn subscription_handles_version_fragmented_push_and_invalid_update() {
         .await
         .unwrap();
         rx.changed().await.unwrap();
-        assert!(rx.borrow().is_none());
+        assert!(matches!(
+            &*rx.borrow(),
+            Update::Waiting(AxStatus::NoControls)
+        ));
         drop(rx);
         task.await.unwrap();
     })
@@ -83,7 +88,7 @@ async fn subscription_handles_version_fragmented_push_and_invalid_update() {
 
 #[tokio::test]
 async fn reconnects_after_failed_connect_silent_subscription_and_eof() {
-    let (tx, mut rx) = watch::channel(None);
+    let (tx, mut rx) = watch::channel(Update::Waiting(AxStatus::Pending));
     let (peers, mut incoming) = tokio::sync::mpsc::channel(1);
     let mut fail = true;
     let task = tokio::spawn(listen(
@@ -106,11 +111,15 @@ async fn reconnects_after_failed_connect_silent_subscription_and_eof() {
             handshake(&mut peer).await;
             rx.borrow_and_update();
             send(&mut peer, &push(|_| {})).await.unwrap();
-            rx.changed().await.unwrap();
-            assert!(rx.borrow().is_some());
+            rx.wait_for(|update| matches!(update, Update::Snapshot(..)))
+                .await
+                .unwrap();
             drop(peer);
             rx.changed().await.unwrap();
-            assert!(rx.borrow().is_none());
+            assert!(matches!(
+                &*rx.borrow(),
+                Update::Waiting(AxStatus::Disconnected)
+            ));
         }
         drop(rx);
         task.await.unwrap();
@@ -121,8 +130,113 @@ async fn reconnects_after_failed_connect_silent_subscription_and_eof() {
 }
 
 #[test]
+fn requires_one_foreground_root_and_rejects_conflicting_application_identity() {
+    for id in [9, 10] {
+        let packet = push(|a| {
+            a[5] = plist!({"NS.objects": [uid(6), uid(7), uid(8), uid(21)]});
+            a[21] = plist!({"associatedRequestType": 1, "resultData": uid(id)});
+        });
+        let len = u32::from_le_bytes(packet[36..40].try_into().unwrap()) as usize;
+        assert_eq!(tree::decode(&packet[48..48 + len]).is_some(), id == 9);
+    }
+}
+
+fn snapshot(at: Instant) -> Update {
+    let packet = push(|_| {});
+    let len = u32::from_le_bytes(packet[36..40].try_into().unwrap()) as usize;
+    Update::Snapshot(at, tree::decode(&packet[48..48 + len]).unwrap())
+}
+
+#[tokio::test]
+async fn slow_capture_renews_an_expiring_push_without_restarting_the_image() {
+    let started = Instant::now() - Duration::from_secs(1);
+    let (old, updates) =
+        watch::channel(snapshot(Instant::now() - FRESH + Duration::from_millis(50)));
+    let mut slot = Some(Subscription { started, updates });
+    let (new, rx) = watch::channel(Update::Waiting(AxStatus::Pending));
+    let frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        Subscription::during(
+            &mut slot,
+            started - FRESH,
+            || Subscription {
+                started: Instant::now(),
+                updates: rx.clone(),
+            },
+            async {
+                old.closed().await;
+                new.send_replace(snapshot(Instant::now()));
+                42
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(frame, 42);
+    let (controls, status) = slot.unwrap().sample(started, 0.5);
+    assert_eq!(status, AxStatus::Ready);
+    assert_eq!(controls.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn input_boundary_discards_even_a_late_push_and_does_not_wait_for_ax() {
+    let changed = Instant::now() - Duration::from_millis(100);
+    let (old, updates) = watch::channel(snapshot(Instant::now()));
+    let mut slot = Some(Subscription {
+        started: changed - FRESH,
+        updates,
+    });
+    let (_new, rx) = watch::channel(Update::Waiting(AxStatus::Pending));
+    Subscription::during(
+        &mut slot,
+        changed,
+        || Subscription {
+            started: Instant::now(),
+            updates: rx.clone(),
+        },
+        async {},
+    )
+    .await;
+    assert!(old.is_closed());
+    assert_eq!(
+        slot.unwrap().sample(changed, 0.5),
+        (serde_json::Value::Null, AxStatus::Pending)
+    );
+}
+
+#[test]
+fn status_is_content_free_and_never_returns_controls_outside_frame_bounds() {
+    let at = Instant::now();
+    let started = at - Duration::from_secs(1);
+    let (tx, updates) = watch::channel(snapshot(at));
+    let ax = Subscription { started, updates };
+    let null = serde_json::Value::Null;
+    assert_eq!(ax.sample(at, 0.5), (null.clone(), AxStatus::Stale));
+    assert_eq!(
+        ax.sample(started, 2.0),
+        (null.clone(), AxStatus::GeometryMismatch)
+    );
+    assert_eq!(
+        serde_json::to_string(&ax.sample(started, 0.5).1).unwrap(),
+        "\"ready\""
+    );
+    tx.send_replace(snapshot(at - FRESH));
+    assert_eq!(ax.sample(started, 0.5), (null.clone(), AxStatus::Stale));
+    drop(tx);
+    assert_eq!(ax.sample(started, 0.5), (null, AxStatus::Disconnected));
+}
+
+#[test]
 fn omits_secure_disabled_remote_unlabelled_and_offscreen_targets() {
     for (index, value) in [
+        (
+            1,
+            plist!({"$class": uid(2), "associatedRequestType": 2, "resultData": uid(3)}),
+        ),
+        (
+            6,
+            plist!({"associatedRequestType": 1, "resultData": uid(9)}),
+        ),
         (5, plist!({"NS.objects": []})),
         (13, plist!({"NS.rectval": "{{1,0},{400,800}}"})),
         (16, plist!({"NS.rectval": "{{NaN,0},{40,20}}"})),

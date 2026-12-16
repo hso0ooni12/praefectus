@@ -30,6 +30,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod ax;
+pub use ax::AxStatus;
 mod ddi;
 mod displays;
 mod pairing;
@@ -243,12 +244,19 @@ impl IphoneScreen {
     }
 }
 
-type Controls = tokio::sync::watch::Receiver<Option<(std::time::Instant, Vec<ax::Control>)>>;
+pub struct IphoneLiveObservation {
+    /// JPEG or PNG. Not part of an action receipt or the ledger.
+    pub bytes: Vec<u8>,
+    pub coordinates: CoordinateObservation,
+    pub controls: serde_json::Value,
+    pub ax_status: AxStatus,
+}
 
 struct Device {
     adapter: AdapterHandle,
     rsd: RsdHandshake,
-    controls: Option<Controls>,
+    live: bool,
+    controls: Option<ax::Subscription>,
     changed_at: std::time::Instant,
     capture: ScreenCaptureServiceClient<Wire>,
     display: Option<(String, i64)>,
@@ -487,6 +495,7 @@ impl IphoneExecutor {
                 Ok(Device {
                     adapter,
                     rsd,
+                    live: false,
                     controls: None,
                     changed_at: std::time::Instant::now(),
                     capture,
@@ -584,7 +593,10 @@ impl IphoneExecutor {
         deadline: i64,
     ) -> Result<IphoneScreen, ProtocolError> {
         self.observe_frame(display, false, false, cancellation, deadline)
-            .map(|(screen, _)| screen)
+            .map(|frame| IphoneScreen {
+                png: frame.bytes,
+                coordinates: frame.coordinates,
+            })
     }
 
     /// Opt-in perception for a live host. Bytes may be JPEG; a strict drag needs a PNG observation.
@@ -596,9 +608,19 @@ impl IphoneExecutor {
         cancellation: &CancellationToken,
         deadline: i64,
     ) -> Result<(Vec<u8>, CoordinateObservation, serde_json::Value), ProtocolError> {
-        let (screen, controls) =
-            self.observe_frame(display, true, allow_video, cancellation, deadline)?;
-        Ok((screen.png, screen.coordinates, controls))
+        let frame = self.observe_live_with_status(display, allow_video, cancellation, deadline)?;
+        Ok((frame.bytes, frame.coordinates, frame.controls))
+    }
+
+    /// As `observe_live`, with a content-free accessibility outcome for this frame.
+    pub fn observe_live_with_status(
+        &self,
+        display: Option<(String, i64)>,
+        allow_video: bool,
+        cancellation: &CancellationToken,
+        deadline: i64,
+    ) -> Result<IphoneLiveObservation, ProtocolError> {
+        self.observe_frame(display, true, allow_video, cancellation, deadline)
     }
 
     fn observe_frame(
@@ -608,7 +630,7 @@ impl IphoneExecutor {
         allow_video: bool,
         cancellation: &CancellationToken,
         deadline: i64,
-    ) -> Result<(IphoneScreen, serde_json::Value), ProtocolError> {
+    ) -> Result<IphoneLiveObservation, ProtocolError> {
         self.run(cancellation, deadline, async |device| {
             if device.display != display {
                 device.last = None;
@@ -619,22 +641,7 @@ impl IphoneExecutor {
                 device.changed_at = std::time::Instant::now();
                 device.display = display;
             }
-            if live && device.controls.is_none() {
-                let (tx, rx) = tokio::sync::watch::channel(None);
-                device.controls = Some(rx);
-                if let Some(service) = device
-                    .rsd
-                    .services
-                    .get("com.apple.accessibility.axAuditDaemon.remoteAXService")
-                {
-                    let port = service.port;
-                    let mut adapter = device.adapter.clone();
-                    tokio::spawn(ax::listen(
-                        async move || Some(Box::new(adapter.connect(port).await.ok()?) as Wire),
-                        tx,
-                    ));
-                }
-            }
+            device.live |= live;
             let preview = if allow_video && device.allow_dynamic_input {
                 #[cfg(target_os = "ios")]
                 if device.media.is_some() && device.changed_at.elapsed() < Duration::from_millis(80)
@@ -648,29 +655,59 @@ impl IphoneExecutor {
             } else {
                 None
             };
-            let (png, coordinates) = match preview {
-                Some(frame) => frame,
-                None if allow_video && device.allow_dynamic_input => capture_live(device).await?,
-                None => capture(device).await?,
+            let route = device
+                .rsd
+                .services
+                .get("com.apple.accessibility.axAuditDaemon.remoteAXService")
+                .filter(|_| live)
+                .map(|service| (device.adapter.clone(), service.port));
+            let changed = device.changed_at;
+            let capture_started = std::time::Instant::now();
+            let mut subscription = device.controls.take();
+            let screenshot = async {
+                match preview {
+                    Some(frame) => Ok(frame),
+                    None if allow_video && device.allow_dynamic_input => capture_live(device).await,
+                    None => capture(device).await,
+                }
             };
+            let (png, coordinates) = if let Some((adapter, port)) = route {
+                ax::Subscription::during(
+                    &mut subscription,
+                    changed,
+                    || ax::Subscription::start(adapter.clone(), port),
+                    screenshot,
+                )
+                .await?
+            } else {
+                screenshot.await?
+            };
+            // A user can also switch apps without going through this executor.
+            // Never reuse a pre-capture push across changed pixels or geometry.
+            let since = if device.last.as_ref().is_some_and(|last| {
+                last.snapshot_content_hash != coordinates.snapshot_content_hash
+                    || last.display_geometry_hash != coordinates.display_geometry_hash
+            }) {
+                capture_started
+            } else {
+                changed
+            };
+            let (controls, ax_status) = match (&subscription, coordinates.displays.first()) {
+                (Some(ax), Some(panel)) if live => {
+                    ax.sample(since, panel.width as f64 / panel.height as f64)
+                }
+                _ => (serde_json::Value::Null, AxStatus::Unavailable),
+            };
+            if live && !matches!(ax_status, AxStatus::Stale | AxStatus::GeometryMismatch) {
+                device.controls = subscription;
+            }
             device.last = Some(coordinates.clone());
-            let controls = device
-                .controls
-                .as_ref()
-                .filter(|rx| live && rx.has_changed().is_ok())
-                .and_then(|rx| {
-                    let current = rx.borrow();
-                    let (at, controls) = current.as_ref()?;
-                    let panel = coordinates.displays.first()?;
-                    let aspect = panel.width as f64 / panel.height as f64;
-                    (*at > device.changed_at
-                        && at.elapsed() < Duration::from_millis(700)
-                        && (controls.first()?.aspect / aspect - 1.0).abs() < 0.01)
-                        .then(|| serde_json::to_value(controls).ok())
-                        .flatten()
-                })
-                .unwrap_or_default();
-            Ok((IphoneScreen { png, coordinates }, controls))
+            Ok(IphoneLiveObservation {
+                bytes: png,
+                coordinates,
+                controls,
+                ax_status,
+            })
         })
     }
 
@@ -1392,7 +1429,7 @@ impl Media {
         #[cfg(target_os = "ios")]
         let reader = frames.clone();
         #[cfg(target_os = "ios")]
-        let decode = device.controls.is_some() && device.allow_dynamic_input;
+        let decode = device.live && device.allow_dynamic_input;
         let media = Self {
             audio: tokio::spawn(async move { while audio.recv().await.is_ok() {} }),
             video: tokio::spawn(async move {
@@ -1558,12 +1595,11 @@ async fn perform(
         device.input = Some(IndigoInput::new(client));
     }
     let record = device.last.clone().ok_or_else(stale)?;
-    let (_, live) =
-        if dynamic_input(action, device.allow_dynamic_input) && device.controls.is_some() {
-            capture_live(device).await?
-        } else {
-            capture(device).await?
-        };
+    let (_, live) = if dynamic_input(action, device.allow_dynamic_input) && device.live {
+        capture_live(device).await?
+    } else {
+        capture(device).await?
+    };
     let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
     let Some(mut touch) = touch else {
         check_protocol_boundary(cancellation, deadline)?;

@@ -12,6 +12,10 @@ Build `praefectus-iphone-host` as a static library and import [Bridge.h](Bridge.
 
 For experimental live observations, include `live_video` in `observe`. Both values opt into read-only accessibility updates when the device supports them. Treat `controls` as private, untrusted screen data. It contains labels, roles and normalized centers measured from the top left, or null when unavailable. No overlay or focus change is requested.
 
+The live response adds `ax_status`: `ready` (controls included), `unavailable` (service not advertised), `pending` (waiting for a push), `disconnected` (connection failed or ended), `no_controls` (unusable update or no eligible controls), `stale`, or `geometry_mismatch`. Only `ready` includes non-null controls. Remove `ax_status`, `controls` and `video` before passing coordinates to strict decoders. Rust hosts can call `IphoneExecutor::observe_live_with_status` with the same arguments as `observe_live`.
+
+Live renews the existing read-only subscription when a push expires during capture. It does not request a direct tree snapshot, wait for AX after capture, or retry the image. Updates must be less than 700 ms old and match the display aspect ratio within 1%. Input or a display switch invalidates the old subscription. A changed image cannot reuse a push from before capture. AX and pixels are not atomic: a transition during capture can still produce inconsistent evidence. Check the image before acting; never infer foreground identity from a label.
+
 Use entries with role `text` as reading evidence only, never as tap targets. A snapshot includes only eligible onscreen elements, not an app’s full dataset. Live captures can be JPEG or PNG. Decode the image by its signature.
 
 Use `live_video: true` with dynamic input to allow a recent, same-size JPEG from the display stream or a fresh screenshot. `video` indicates JPEG encoding, not whether the stream is connected. Use `false` for a PNG before a drag. Omit the field for the original PNG-only response. The executor still checks the display before input.
