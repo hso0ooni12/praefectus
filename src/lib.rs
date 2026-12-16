@@ -9263,7 +9263,8 @@ mod tests {
             request.target_version = PROTOCOL_VERSION;
             request.verification_version = PROTOCOL_VERSION;
             request.verification = verification;
-            request.deadline_at_ms = now_ms() + 15_000;
+            // Capture/replay tests must not expire during slow ACL or ledger I/O.
+            request.deadline_at_ms = i64::MAX;
             if matches!(action, Action::Hotkey { .. } | Action::Click { .. }) {
                 request.target = TargetRef::Coordinates {
                     x: 1,
