@@ -39,10 +39,23 @@
   p { max-width: 31em; margin: 0 auto 2em; text-wrap: balance; font-size: clamp(17px, 2vw, 21px); letter-spacing: -.02em; color: #444 }
   button { position: relative; margin: auto; padding: 15px 19px; font: 14px/1.5 Menlo, Consolas, monospace;
     background: #161616; color: white; cursor: pointer; border: 0; border-radius: 5px }
-  button:hover { background: #343434 }
+  .copy:hover { background: #343434 }
   button:active { transform: translateY(1px) }
   button:focus-visible { outline: 2px solid black; outline-offset: 4px }
-  code { font: inherit; user-select: all }
+  .logo { background: transparent; padding: 0; cursor: pointer }
+  .logo canvas { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: min(400px, 100vw); pointer-events: none }
+  .copy { transition: background-color 260ms ease }
+  .copy.copied { background: #107344 }
+  .copy path { transition: transform 240ms cubic-bezier(.22, 1, .36, 1), opacity 140ms ease }
+  .copy .corner { transform-origin: 6px 16px }
+  .copied .corner { transform: translate(1px, -3px) rotate(-45deg) scale(1.2, .6) }
+  .copied .sheets { opacity: 0; transform: translate(1px, 2px) }
+  .copied output { clip-path: inset(50%) }
+  @media (prefers-reduced-motion: reduce) {
+    .copy path { transition: none }
+  }
+  code { font: inherit; user-select: text }
   output { display: block; position: absolute; inset: calc(100% + 8px) 0 auto; color: #444; font: 14px/1.5 'Helvetica Neue', Helvetica, sans-serif }
   @media (max-width: 520px) {
     nav { gap: 1.1em }
@@ -60,13 +73,17 @@
   </nav>
 </header>
 <main>
-  <img width="108" height="108" src="/cursor.svg" alt="">
+  <button class="logo" type="button" aria-label="Burst the Praefectus logo">
+    <img width="108" height="108" src="/cursor.svg" alt="">
+    <canvas width="800" height="800" aria-hidden="true"></canvas>
+  </button>
   <h1>Praefectus</h1>
   <p>Background computer use on Mac. Standalone control on iPhone.</p>
-  <button type="button" aria-label="Copy cargo add praefectus">
+  <button class="copy" type="button" aria-label="Copy cargo add praefectus">
     <code>cargo add praefectus</code>
     <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-      <rect x="6" y="6" width="10" height="10" rx="1.5"/><path d="M12 4V3q0-1-1-1H3q-1 0-1 1v8q0 1 1 1h1"/>
+      <path class="sheets" d="M6 6H14.5Q16 6 16 7.5V16M12 4V3q0-1-1-1H3q-1 0-1 1v8q0 1 1 1h1"/>
+      <path class="corner" d="M6 6V16H16" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
     </svg>
     <output aria-live="polite"></output>
   </button>
@@ -95,7 +112,57 @@
   <a href="https://github.com/softwarecorporation/praefectus/tree/main/native/iphone">iPhone guide (experimental) ↗</a>
 </footer>
 <script>
-  const button = document.querySelector('button');
+  const logo = document.querySelector('.logo');
+  const cursor = logo.querySelector('img');
+  const canvas = logo.querySelector('canvas');
+  const ctx = canvas.getContext('2d');
+  let burst;
+  logo.onclick = () => {
+    if (!cursor.naturalWidth || !ctx) return;
+    cancelAnimationFrame(burst);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    cursor.getAnimations().forEach(animation => animation.cancel());
+    if (reduced) {
+      cursor.animate({ opacity: [.55, 1] }, 250);
+      return;
+    }
+    cursor.animate([{ opacity: 0 }, { opacity: 0, offset: .42 }, { opacity: 1 }],
+      { duration: 800, easing: 'ease-in-out' });
+    ctx.drawImage(cursor, 0, 0, 108, 108);
+    const pixels = ctx.getImageData(0, 0, 108, 108).data;
+    const dots = [];
+    for (let y = 1; y < 108; y += 3) {
+      for (let x = 1; x < 108; x += 3) {
+        if (pixels[(y * 108 + x) * 4 + 3] < 60) continue;
+        const angle = Math.atan2(y - 54, x - 54) + Math.random() - .5;
+        const speed = 45 + Math.random() * 140;
+        dots.push({ x: x - 54, y: y - 54, dx: Math.cos(angle) * speed, dy: Math.sin(angle) * speed });
+      }
+    }
+    const start = performance.now();
+    const scale = 800 / canvas.clientWidth;
+    ctx.fillStyle = '#161616';
+    function draw(now) {
+      ctx.clearRect(0, 0, 800, 800);
+      const t = Math.max(0, (now - start) / 700);
+      if (t >= 1) return;
+      const travel = 1 - (1 - t) ** 3;
+      ctx.save();
+      ctx.translate(400, 400);
+      ctx.scale(scale, scale);
+      ctx.globalAlpha = 1 - t * t;
+      for (const dot of dots) {
+        ctx.beginPath();
+        ctx.arc(dot.x * (1 - travel) + dot.dx * travel, dot.y * (1 - travel) + dot.dy * travel, 1.6 * (1 - t), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+      burst = requestAnimationFrame(draw);
+    }
+    draw(start);
+  };
+  const button = document.querySelector('.copy');
   const statusText = document.querySelector('output');
   const command = document.querySelector('code');
   const motion = document.querySelector('.motion');
@@ -116,17 +183,25 @@
     const paused = document.querySelector('.credit').classList.toggle('paused');
     motion.textContent = paused ? 'Resume logos' : 'Pause logos';
   };
-  let reset;
+  let reset, attempt = 0;
   button.onclick = async () => {
+    const current = ++attempt;
     clearTimeout(reset);
     try {
       await navigator.clipboard.writeText(command.textContent);
+      if (current !== attempt) return;
+      button.classList.add('copied');
       statusText.value = 'Copied';
     } catch {
+      if (current !== attempt) return;
+      button.classList.remove('copied');
       window.getSelection().selectAllChildren(command);
       statusText.value = 'Copy the selected command';
     }
-    reset = setTimeout(() => statusText.value = '', 2500);
+    reset = setTimeout(() => {
+      button.classList.remove('copied');
+      statusText.value = '';
+    }, 2500);
   };
 </script>
 </html>
