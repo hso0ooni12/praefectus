@@ -1919,19 +1919,49 @@ async fn close_after_keyboard_cleanup(
     cleanup: Option<JoinHandle<()>>,
     close: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
+    close_after_keyboard_cleanup_with_spawn(runtime, cleanup, close, |worker| {
+        std::thread::Builder::new()
+            .name("iphone-keyboard-cleanup".into())
+            .spawn(worker)
+    })
+    .await
+}
+
+async fn close_after_keyboard_cleanup_with_spawn(
+    runtime: Arc<Runtime>,
+    cleanup: Option<JoinHandle<()>>,
+    close: impl Future<Output = ()> + Send + 'static,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
     if let Some(cleanup) = cleanup {
         // Retain the runtime and adapter through ordinary executor destruction.
         // Creation is bounded by IO_TIMEOUT and removal by 500 ms. The final
         // runtime owner must drop outside Tokio, after block_on has returned.
-        std::thread::Builder::new()
-            .name("iphone-keyboard-cleanup".into())
-            .spawn(move || {
+        let (send, receive) = std::sync::mpsc::sync_channel::<(Arc<Runtime>, JoinHandle<()>, _)>(1);
+        let worker = spawn(Box::new(move || {
+            if let Ok((runtime, cleanup, close)) = receive.recv() {
                 runtime.block_on(async move {
                     let _ = cleanup.await;
                     close.await;
                 });
-            })
-            .map(Some)
+            }
+        }));
+        // Do not put ownership into a closure that spawn may discard on error.
+        let payload = (runtime, cleanup, close);
+        let (error, (_runtime, cleanup, close)) = match worker {
+            Ok(worker) => match send.send(payload) {
+                Ok(()) => return Ok(Some(worker)),
+                Err(payload) => (
+                    std::io::Error::other("keyboard cleanup worker stopped before handoff"),
+                    payload.0,
+                ),
+            },
+            Err(error) => (error, payload),
+        };
+        // Resource exhaustion costs a bounded foreground wait, not lost cleanup.
+        let _ = cleanup.await;
+        close.await;
+        Err(error)
     } else {
         close.await;
         Ok(None)
@@ -2138,30 +2168,32 @@ mod tests {
                 let token = CancellationToken::default();
                 let expired = matches!(mode, "deadline" | "late_deadline");
                 let confirm = !matches!(mode, "confirmation_error" | "late_error");
-                let deadline = if expired { now_ms() + 200 } else { i64::MAX };
                 {
-                    let operation = bounded(&token, deadline, async {
+                    let operation = async {
                         HidKeyboard::create(
                             UniversalHidServiceClient::new(xpc),
                             &mut pending,
                             &mut held,
                         ).await?;
-                        check_protocol_boundary(&token, deadline)?;
+                        check_protocol_boundary(&token, i64::MAX)?;
                         let keyboard = held.as_mut().unwrap();
                         keyboard.client.set_main_keyboard_usages(
                             &mut keyboard.service,
                             [KeyboardUsage::new(0x19).unwrap()],
                         ).await.map_err(|_| service_error())
-                    });
+                    };
                     tokio::pin!(operation);
                     tokio::select! {
                         result = &mut operation => panic!("creation returned before confirmation: {result:?}"),
-                        result = entered => result.unwrap(),
+                        result = tokio::time::timeout(Duration::from_secs(2), entered) => result.unwrap().unwrap(),
                     }
                     if !expired {
                         token.cancel();
                     }
-                    let result = operation.await;
+                    // Expire only after the peer proves remote creation reached
+                    // confirmation; confirmation stays blocked throughout.
+                    let deadline = if expired { now_ms() - 1 } else { i64::MAX };
+                    let result = bounded(&token, deadline, &mut operation).await;
                     if expired {
                         assert!(matches!(result, Err(ProtocolError::ObservationExpired)));
                     } else {
@@ -2211,6 +2243,52 @@ mod tests {
                 };
                 assert_eq!(events, expected, "mode: {mode}");
                 assert!(pending.is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn keyboard_cleanup_spawn_failure_still_finishes_and_closes() {
+        let runtime = Arc::new(Runtime::new().unwrap());
+        runtime.block_on(async {
+            for fail_spawn in [true, false] {
+                let (release, released) = tokio::sync::oneshot::channel();
+                let cleanup = tokio::spawn(async move {
+                    released.await.unwrap();
+                });
+                let completion = cleanup.abort_handle();
+                let (closed, mut close_seen) = tokio::sync::oneshot::channel();
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    close_after_keyboard_cleanup_with_spawn(
+                        runtime.clone(),
+                        Some(cleanup),
+                        async move {
+                            assert!(
+                                completion.is_finished(),
+                                "fallback closed before cleanup finished"
+                            );
+                            closed.send(()).unwrap();
+                        },
+                        move |worker| {
+                            release.send(()).unwrap();
+                            drop(worker);
+                            if fail_spawn {
+                                Err(std::io::Error::other("injected thread spawn failure"))
+                            } else {
+                                // A worker that exits before accepting the payload.
+                                std::thread::Builder::new().spawn(|| {})
+                            }
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+                assert!(result.is_err());
+                assert!(
+                    close_seen.try_recv().is_ok(),
+                    "spawn failure dropped cleanup/close payload"
+                );
             }
         });
     }
@@ -2514,17 +2592,56 @@ mod tests {
                     x: 75,
                     y: 450,
                 };
+                let (mut down, mut down_wire) = indigo_wire().await;
+                down.send(key, ButtonState::Down).await.unwrap();
+                drop(down);
+                let mut expected_down = Vec::new();
+                down_wire.read_to_end(&mut expected_down).await.unwrap();
+                let mut bytes = Vec::new();
+                let mut actual = if cancel {
+                    vec![0; expected_down.len()]
+                } else {
+                    Vec::new()
+                };
                 let mut hid = None;
                 let mut indigo = Some(input);
                 let token = CancellationToken::default();
                 let start = std::time::Instant::now();
+                let hold_duration = if cancel { Duration::MAX } else { duration };
                 let result = bounded(&token, i64::MAX, async {
                     tokio::try_join!(
-                        contact.hold(&mut hid, duration),
-                        indigo.as_mut().unwrap().hold(key, duration),
+                        contact.hold(&mut hid, hold_duration),
+                        indigo.as_mut().unwrap().hold(key, hold_duration),
                         async {
                             if cancel {
-                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                tokio::time::timeout(Duration::from_secs(2), async {
+                                    let mut preface = [0; 24];
+                                    peer.read_exact(&mut preface).await?;
+                                    bytes.extend_from_slice(&preface);
+                                    loop {
+                                        let mut header = [0; 9];
+                                        peer.read_exact(&mut header).await?;
+                                        let length = u32::from_be_bytes([
+                                            0, header[0], header[1], header[2],
+                                        ])
+                                            as usize;
+                                        let mut frame = vec![0; length];
+                                        peer.read_exact(&mut frame).await?;
+                                        bytes.extend_from_slice(&header);
+                                        bytes.extend_from_slice(&frame);
+                                        if frame.windows(8).any(|w| {
+                                            w == [9, 1, 5, TOUCHSCREEN_STATE_CONTACT, 75, 0, 194, 1]
+                                        }) {
+                                            break;
+                                        }
+                                    }
+                                    secondary.read_exact(&mut actual).await?;
+                                    assert_eq!(actual, expected_down);
+                                    Ok::<(), std::io::Error>(())
+                                })
+                                .await
+                                .unwrap()
+                                .unwrap();
                                 token.cancel();
                             }
                             Ok(())
@@ -2542,7 +2659,6 @@ mod tests {
                 HidContact::finish(&mut hid).await;
                 IndigoInput::finish(&mut indigo, result.is_ok()).await;
                 drop(indigo);
-                let mut bytes = Vec::new();
                 peer.read_to_end(&mut bytes).await.unwrap();
                 let states: Vec<_> = bytes
                     .windows(8)
@@ -2558,7 +2674,6 @@ mod tests {
                 expected.send(key, ButtonState::Up).await.unwrap();
                 drop(expected);
                 let mut events = Vec::new();
-                let mut actual = Vec::new();
                 reference.read_to_end(&mut events).await.unwrap();
                 secondary.read_to_end(&mut actual).await.unwrap();
                 assert!(actual == events);
