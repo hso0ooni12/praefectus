@@ -14,9 +14,26 @@
   header, footer { justify-content: space-between; flex-wrap: wrap; gap: .5em 1em }
   header { align-self: start }
   footer { align-self: end; color: #595959; font-size: 14px }
+  .credit { margin: 3rem auto 0; width: min(100%, 560px); color: #595959 }
+  .credit small { display: block; font-size: 11px; margin-top: .7rem }
+  .credit-title { font-size: 13px }
+  .carousel { display: block; overflow: hidden; margin-top: .8rem; padding: .5rem 0 }
+  .carousel-track, .carousel-group { display: flex; width: max-content }
+  .carousel-track { animation: logos 22s linear infinite }
+  .carousel-group { align-items: center; gap: 48px; padding-right: 48px }
+  .carousel img { display: block; width: 160px; height: auto }
+  .carousel:hover .carousel-track, .carousel:focus-visible .carousel-track,
+  .credit.paused .carousel-track { animation-play-state: paused }
+  .credit .motion { display: inline-block; margin-top: .5rem; padding: .3rem .5rem;
+    font: inherit; font-size: 11px; color: #595959; background: transparent; text-decoration: underline }
+  @keyframes logos { to { transform: translateX(-50%) } }
+  @media (prefers-reduced-motion: reduce) {
+    .carousel-track { animation: none }
+    .credit .motion { display: none }
+  }
   a { color: inherit; text-decoration: underline transparent; text-underline-offset: .3em; padding-block: .6em }
   a:hover, a:focus-visible { text-decoration-color: currentColor }
-  main { text-align: center; padding-block: 3rem 4rem }
+  main { min-width: 0; text-align: center; padding-block: 3rem 4rem }
   h1 { margin: .12em 0 .22em; font: 400 clamp(3rem, 16vw, 9rem)/1 'Times New Roman', Times, serif; letter-spacing: -.045em; padding-right: .045em }
   p { max-width: 31em; margin: 0 auto 2em; text-wrap: balance; font-size: clamp(17px, 2vw, 21px); letter-spacing: -.02em; color: #444 }
   button { position: relative; margin: auto; padding: 15px 19px; font: 14px/1.5 Menlo, Consolas, monospace;
@@ -52,16 +69,40 @@
     </svg>
     <output aria-live="polite"></output>
   </button>
+  <section class="credit" aria-label="OpenRouter credit">
+    <span class="credit-title">Backed by OpenRouter</span>
+    <a class="carousel" href="https://openrouter.ai" aria-label="OpenRouter">
+      <span class="carousel-track" aria-hidden="true">
+        <span class="carousel-group">
+          <img src="/openrouter.svg" width="1024" height="169" alt="">
+          <img src="/openrouter.svg" width="1024" height="169" alt="">
+          <img src="/openrouter.svg" width="1024" height="169" alt="">
+        </span>
+        <span class="carousel-group">
+          <img src="/openrouter.svg" width="1024" height="169" alt="">
+          <img src="/openrouter.svg" width="1024" height="169" alt="">
+          <img src="/openrouter.svg" width="1024" height="169" alt="">
+        </span>
+      </span>
+    </a>
+    <small>(they gave me free credit let me larp)</small>
+    <button class="motion" type="button" aria-pressed="false">Pause logos</button>
+  </section>
 </main>
 <footer>
   <a href="https://tsc.hk">Software Corporation (Hong Kong)</a>
-  <a href="https://openrouter.ai">Backed by OpenRouter</a>
   <a href="https://github.com/softwarecorporation/praefectus/tree/main/native/iphone">iPhone guide (experimental) ↗</a>
 </footer>
 <script>
   const button = document.querySelector('button');
   const statusText = document.querySelector('output');
   const command = document.querySelector('code');
+  const motion = document.querySelector('.motion');
+  motion.onclick = () => {
+    const paused = document.querySelector('.credit').classList.toggle('paused');
+    motion.setAttribute('aria-pressed', String(paused));
+    motion.textContent = paused ? 'Resume logos' : 'Pause logos';
+  };
   let reset;
   button.onclick = async () => {
     clearTimeout(reset);
