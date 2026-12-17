@@ -53,11 +53,11 @@ const FRESH: Duration = Duration::from_millis(700);
 impl Subscription {
     pub fn start(mut adapter: super::AdapterHandle, port: u16) -> Self {
         let (tx, updates) = watch::channel(Update::Waiting(AxStatus::Pending));
+        let started = Instant::now();
         tokio::spawn(listen(
             async move || Some(Box::new(adapter.connect(port).await.ok()?) as Wire),
             tx,
         ));
-        let started = Instant::now();
         Self {
             started,
             cutoff: started,
