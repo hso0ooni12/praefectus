@@ -265,7 +265,6 @@ struct Device {
     last: Option<CoordinateObservation>,
     media: Option<Media>,
     media_failed_at: Option<std::time::Instant>,
-    jpeg_unavailable: bool,
     input: Option<IndigoInput>,
     held_touch: Option<HidContact>,
     held_keyboard: Option<HidKeyboard>,
@@ -508,7 +507,6 @@ impl IphoneExecutor {
                     last: None,
                     media: None,
                     media_failed_at: None,
-                    jpeg_unavailable: false,
                     input: None,
                     held_touch: None,
                     held_keyboard: None,
@@ -657,7 +655,6 @@ impl IphoneExecutor {
                 device.last = None;
                 device.media = None;
                 device.media_failed_at = None;
-                device.jpeg_unavailable = false;
                 device.input = None;
                 device.changed_at = std::time::Instant::now();
                 device.display = display;
@@ -688,7 +685,6 @@ impl IphoneExecutor {
             let screenshot = async {
                 match preview {
                     Some(frame) => Ok(frame),
-                    None if allow_video && device.allow_dynamic_input => capture_live(device).await,
                     None => capture(device).await,
                 }
             };
@@ -839,33 +835,6 @@ async fn bounded<T>(
         },
         result = &mut stop => { result?; Err(service_error()) }
     }
-}
-
-async fn capture_live(
-    device: &mut Device,
-) -> Result<(Vec<u8>, CoordinateObservation), ProtocolError> {
-    #[cfg(target_os = "ios")]
-    if !device.jpeg_unavailable {
-        let display = device.display.as_ref().map(|(id, _)| id.as_str());
-        if let Ok(bytes) = device
-            .capture
-            .take_screenshot(display, ImageFormat::Jpeg)
-            .await
-        {
-            if let Some((width, height)) = video::jpeg_size(&bytes) {
-                let hash = hash_bytes(&bytes);
-                let screen = screen_with_geometry(bytes, &device.rsd.uuid, width, height, hash)?;
-                return bind_display(device, screen);
-            }
-            device.jpeg_unavailable = true;
-            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                let screen = screen_from_png(bytes, &device.rsd.uuid)?;
-                return bind_display(device, screen);
-            }
-        }
-        device.jpeg_unavailable = true;
-    }
-    capture(device).await
 }
 
 async fn capture(device: &mut Device) -> Result<(Vec<u8>, CoordinateObservation), ProtocolError> {
@@ -1715,11 +1684,7 @@ async fn perform(
         device.input = Some(IndigoInput::new(client));
     }
     let record = device.last.clone().ok_or_else(stale)?;
-    let (_, live) = if dynamic_input(action, device.allow_dynamic_input) && device.live {
-        capture_live(device).await?
-    } else {
-        capture(device).await?
-    };
+    let (_, live) = capture(device).await?;
     let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
     let Some(mut touch) = touch else {
         check_protocol_boundary(cancellation, deadline)?;

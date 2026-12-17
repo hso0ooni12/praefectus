@@ -53,23 +53,6 @@ fn fresh(frame: Instant, changed: Instant, now: Instant) -> bool {
 pub(super) use apple::Frames;
 
 #[cfg(target_os = "ios")]
-pub(super) fn jpeg_size(bytes: &[u8]) -> Option<(i64, i64)> {
-    unsafe extern "C" {
-        fn pf_jpeg_size(bytes: *const u8, len: usize, width: *mut u32, height: *mut u32) -> bool;
-    }
-    if bytes.len() > 32 * 1024 * 1024
-        || !bytes.starts_with(&[0xff, 0xd8])
-        || !bytes.ends_with(&[0xff, 0xd9])
-    {
-        return None;
-    }
-    let (mut width, mut height) = (0, 0);
-    // The bridge borrows bytes and both output slots only for this call.
-    unsafe { pf_jpeg_size(bytes.as_ptr(), bytes.len(), &mut width, &mut height) }
-        .then_some((width.into(), height.into()))
-}
-
-#[cfg(target_os = "ios")]
 mod apple {
     use super::*;
     use idevice::core_device::{build_frame_ack, build_keyframe_request, build_rctl, is_rtcp};
