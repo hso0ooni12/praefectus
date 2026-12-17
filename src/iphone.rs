@@ -17,8 +17,9 @@ use idevice::core_device::{
     AppServiceClient, ButtonState, CallInfoBlob, DigitizerEdge, DigitizerEventType,
     DigitizerTarget, DisplayServiceClient, ImageFormat, IndigoHidClient, KeyboardUsage,
     MainKeyboardService, PasteboardServiceClient, ScreenCaptureServiceClient,
-    UniversalHidServiceClient, build_screen_audio_offer, build_screen_video_offer,
-    build_start_audio_parameters, build_start_video_parameters,
+    TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE, UniversalHidServiceClient,
+    build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
+    build_start_video_parameters,
 };
 use idevice::provider::RsdProvider;
 use idevice::rsd::RsdHandshake;
@@ -30,15 +31,16 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod ax;
+pub use ax::AxStatus;
 mod ddi;
 mod displays;
 mod pairing;
 pub use pairing::{IphonePairing, PairingUpdate};
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
 mod usb;
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "visionos", test))]
 mod video;
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
 pub use usb::observe_iphone_over_usb;
 
 use crate::{
@@ -113,7 +115,7 @@ impl IphoneConfig {
 /// Requires an existing lockdown trust relationship; never accepts a network mux endpoint.
 /// Returns secret plist bytes for protected import into the phone host, not logging.
 /// The public iOS setup PIN is not an identity credential: physical USB is the trust anchor.
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
 pub fn pair_iphone_over_usb(udid: &str) -> Result<Vec<u8>, ProtocolError> {
     use idevice::IdeviceService;
     use idevice::lockdown::LockdownClient;
@@ -243,12 +245,19 @@ impl IphoneScreen {
     }
 }
 
-type Controls = tokio::sync::watch::Receiver<Option<(std::time::Instant, Vec<ax::Control>)>>;
+pub struct IphoneLiveObservation {
+    /// JPEG or PNG. Not part of an action receipt or the ledger.
+    pub bytes: Vec<u8>,
+    pub coordinates: CoordinateObservation,
+    pub controls: serde_json::Value,
+    pub ax_status: AxStatus,
+}
 
 struct Device {
     adapter: AdapterHandle,
     rsd: RsdHandshake,
-    controls: Option<Controls>,
+    live: bool,
+    controls: Option<ax::Subscription>,
     changed_at: std::time::Instant,
     capture: ScreenCaptureServiceClient<Wire>,
     display: Option<(String, i64)>,
@@ -256,15 +265,17 @@ struct Device {
     last: Option<CoordinateObservation>,
     media: Option<Media>,
     media_failed_at: Option<std::time::Instant>,
-    jpeg_unavailable: bool,
     input: Option<IndigoInput>,
+    held_touch: Option<HidContact>,
+    held_keyboard: Option<HidKeyboard>,
+    creating_keyboard: Option<JoinHandle<Result<HidKeyboard, ProtocolError>>>,
     broken: bool,
     _pairing: RemotePairingClient<RpPairingSocket<tokio::net::TcpStream>>,
 }
 
 impl Device {
     fn preview(&self) -> Option<(Vec<u8>, CoordinateObservation)> {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "visionos"))]
         if let (Some(media), Some(record)) = (&self.media, &self.last)
             && !media.video.is_finished()
             && let Some(panel) = record.displays.first()
@@ -284,7 +295,7 @@ impl Device {
 }
 
 struct Inner {
-    runtime: Runtime,
+    runtime: Arc<Runtime>,
     device: Mutex<Device>,
     session: IphoneSession,
 }
@@ -487,6 +498,7 @@ impl IphoneExecutor {
                 Ok(Device {
                     adapter,
                     rsd,
+                    live: false,
                     controls: None,
                     changed_at: std::time::Instant::now(),
                     capture,
@@ -495,8 +507,10 @@ impl IphoneExecutor {
                     last: None,
                     media: None,
                     media_failed_at: None,
-                    jpeg_unavailable: false,
                     input: None,
+                    held_touch: None,
+                    held_keyboard: None,
+                    creating_keyboard: None,
                     broken: false,
                     _pairing: pairing,
                 })
@@ -519,7 +533,7 @@ impl IphoneExecutor {
             native_input,
         };
         Ok(Self(Arc::new(Inner {
-            runtime,
+            runtime: Arc::new(runtime),
             device: Mutex::new(device),
             session,
         })))
@@ -549,11 +563,15 @@ impl IphoneExecutor {
         if device.broken {
             return Err(service_error());
         }
-        let result = self.0.runtime.block_on(async {
+        let (result, keyboard_cleanup) = self.0.runtime.block_on(async {
             let result = bounded(cancellation, deadline, operation(&mut device)).await;
-            // The operation may have been dropped mid-chord. Keep the adapter alive for key-up.
+            // The operation may have been dropped mid-contact or mid-chord.
+            HidContact::finish(&mut device.held_touch).await;
+            let keyboard_cleanup =
+                HidKeyboard::finish_creation(&mut device.creating_keyboard).await;
+            HidKeyboard::finish(&mut device.held_keyboard).await;
             IndigoInput::finish(&mut device.input, result.is_ok()).await;
-            result
+            (result, keyboard_cleanup)
         });
         if matches!(
             result,
@@ -563,7 +581,17 @@ impl IphoneExecutor {
         ) {
             device.broken = true;
             device.media = None;
-            let _ = self.0.runtime.block_on(device.adapter.close());
+            let mut adapter = device.adapter.clone();
+            let owner = self.0.clone();
+            let _ = self.0.runtime.block_on(close_after_keyboard_cleanup(
+                self.0.runtime.clone(),
+                keyboard_cleanup,
+                async move {
+                    // Keep the authenticated pairing connection alive with its tunnel.
+                    let _owner = owner;
+                    let _ = adapter.close().await;
+                },
+            ));
         }
         result
     }
@@ -584,7 +612,10 @@ impl IphoneExecutor {
         deadline: i64,
     ) -> Result<IphoneScreen, ProtocolError> {
         self.observe_frame(display, false, false, cancellation, deadline)
-            .map(|(screen, _)| screen)
+            .map(|frame| IphoneScreen {
+                png: frame.bytes,
+                coordinates: frame.coordinates,
+            })
     }
 
     /// Opt-in perception for a live host. Bytes may be JPEG; a strict drag needs a PNG observation.
@@ -596,9 +627,19 @@ impl IphoneExecutor {
         cancellation: &CancellationToken,
         deadline: i64,
     ) -> Result<(Vec<u8>, CoordinateObservation, serde_json::Value), ProtocolError> {
-        let (screen, controls) =
-            self.observe_frame(display, true, allow_video, cancellation, deadline)?;
-        Ok((screen.png, screen.coordinates, controls))
+        let frame = self.observe_live_with_status(display, allow_video, cancellation, deadline)?;
+        Ok((frame.bytes, frame.coordinates, frame.controls))
+    }
+
+    /// As `observe_live`, with a content-free accessibility outcome for this frame.
+    pub fn observe_live_with_status(
+        &self,
+        display: Option<(String, i64)>,
+        allow_video: bool,
+        cancellation: &CancellationToken,
+        deadline: i64,
+    ) -> Result<IphoneLiveObservation, ProtocolError> {
+        self.observe_frame(display, true, allow_video, cancellation, deadline)
     }
 
     fn observe_frame(
@@ -608,35 +649,19 @@ impl IphoneExecutor {
         allow_video: bool,
         cancellation: &CancellationToken,
         deadline: i64,
-    ) -> Result<(IphoneScreen, serde_json::Value), ProtocolError> {
+    ) -> Result<IphoneLiveObservation, ProtocolError> {
         self.run(cancellation, deadline, async |device| {
             if device.display != display {
                 device.last = None;
                 device.media = None;
                 device.media_failed_at = None;
-                device.jpeg_unavailable = false;
                 device.input = None;
                 device.changed_at = std::time::Instant::now();
                 device.display = display;
             }
-            if live && device.controls.is_none() {
-                let (tx, rx) = tokio::sync::watch::channel(None);
-                device.controls = Some(rx);
-                if let Some(service) = device
-                    .rsd
-                    .services
-                    .get("com.apple.accessibility.axAuditDaemon.remoteAXService")
-                {
-                    let port = service.port;
-                    let mut adapter = device.adapter.clone();
-                    tokio::spawn(ax::listen(
-                        async move || Some(Box::new(adapter.connect(port).await.ok()?) as Wire),
-                        tx,
-                    ));
-                }
-            }
+            device.live |= live;
             let preview = if allow_video && device.allow_dynamic_input {
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", target_os = "visionos"))]
                 if device.media.is_some() && device.changed_at.elapsed() < Duration::from_millis(80)
                 {
                     tokio::time::sleep_until(
@@ -648,29 +673,60 @@ impl IphoneExecutor {
             } else {
                 None
             };
-            let (png, coordinates) = match preview {
-                Some(frame) => frame,
-                None if allow_video && device.allow_dynamic_input => capture_live(device).await?,
-                None => capture(device).await?,
+            let route = device
+                .rsd
+                .services
+                .get("com.apple.accessibility.axAuditDaemon.remoteAXService")
+                .filter(|_| live)
+                .map(|service| (device.adapter.clone(), service.port));
+            let changed = device.changed_at;
+            let capture_started = std::time::Instant::now();
+            let mut subscription = device.controls.take();
+            let screenshot = async {
+                match preview {
+                    Some(frame) => Ok(frame),
+                    None => capture(device).await,
+                }
             };
+            let (png, coordinates) = if let Some((adapter, port)) = route {
+                ax::Subscription::during(
+                    &mut subscription,
+                    changed,
+                    || ax::Subscription::start(adapter.clone(), port),
+                    screenshot,
+                )
+                .await?
+            } else {
+                screenshot.await?
+            };
+            // A user can also switch apps without going through this executor.
+            // Never reuse a pre-capture push across changed pixels or geometry.
+            let since = if device.last.as_ref().is_some_and(|last| {
+                last.snapshot_content_hash != coordinates.snapshot_content_hash
+                    || last.display_geometry_hash != coordinates.display_geometry_hash
+            }) {
+                capture_started
+            } else {
+                changed
+            };
+            let (controls, ax_status) = match coordinates.displays.first() {
+                Some(panel) if live => sample_controls(
+                    &mut subscription,
+                    since,
+                    panel.width as f64 / panel.height as f64,
+                ),
+                _ => (serde_json::Value::Null, AxStatus::Unavailable),
+            };
+            if live {
+                device.controls = subscription;
+            }
             device.last = Some(coordinates.clone());
-            let controls = device
-                .controls
-                .as_ref()
-                .filter(|rx| live && rx.has_changed().is_ok())
-                .and_then(|rx| {
-                    let current = rx.borrow();
-                    let (at, controls) = current.as_ref()?;
-                    let panel = coordinates.displays.first()?;
-                    let aspect = panel.width as f64 / panel.height as f64;
-                    (*at > device.changed_at
-                        && at.elapsed() < Duration::from_millis(700)
-                        && (controls.first()?.aspect / aspect - 1.0).abs() < 0.01)
-                        .then(|| serde_json::to_value(controls).ok())
-                        .flatten()
-                })
-                .unwrap_or_default();
-            Ok((IphoneScreen { png, coordinates }, controls))
+            Ok(IphoneLiveObservation {
+                bytes: png,
+                coordinates,
+                controls,
+                ax_status,
+            })
         })
     }
 
@@ -719,6 +775,22 @@ impl IphoneExecutor {
     }
 }
 
+fn sample_controls(
+    subscription: &mut Option<ax::Subscription>,
+    since: std::time::Instant,
+    aspect: f64,
+) -> (serde_json::Value, AxStatus) {
+    let result = match subscription {
+        Some(ax) => ax.sample(since, aspect),
+        None => (serde_json::Value::Null, AxStatus::Unavailable),
+    };
+    // A stale sample stays hidden while the healthy subscription awaits a newer push.
+    if result.1 == AxStatus::GeometryMismatch {
+        *subscription = None;
+    }
+    result
+}
+
 fn visible_apps(
     apps: Vec<idevice::core_device::AppListEntry>,
 ) -> std::collections::BTreeMap<String, String> {
@@ -763,33 +835,6 @@ async fn bounded<T>(
         },
         result = &mut stop => { result?; Err(service_error()) }
     }
-}
-
-async fn capture_live(
-    device: &mut Device,
-) -> Result<(Vec<u8>, CoordinateObservation), ProtocolError> {
-    #[cfg(target_os = "ios")]
-    if !device.jpeg_unavailable {
-        let display = device.display.as_ref().map(|(id, _)| id.as_str());
-        if let Ok(bytes) = device
-            .capture
-            .take_screenshot(display, ImageFormat::Jpeg)
-            .await
-        {
-            if let Some((width, height)) = video::jpeg_size(&bytes) {
-                let hash = hash_bytes(&bytes);
-                let screen = screen_with_geometry(bytes, &device.rsd.uuid, width, height, hash)?;
-                return bind_display(device, screen);
-            }
-            device.jpeg_unavailable = true;
-            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                let screen = screen_from_png(bytes, &device.rsd.uuid)?;
-                return bind_display(device, screen);
-            }
-        }
-        device.jpeg_unavailable = true;
-    }
-    capture(device).await
 }
 
 async fn capture(device: &mut Device) -> Result<(Vec<u8>, CoordinateObservation), ProtocolError> {
@@ -1256,13 +1301,25 @@ fn valid_bundle(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
-fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), ProtocolError> {
-    let valid = match action {
+fn click_duration(action: &Action) -> Option<Duration> {
+    match action {
         Action::Click {
             button: MouseButton::Left,
             count: 1,
             ..
-        } => true,
+        } => Some(Duration::from_millis(50)),
+        Action::Click {
+            button: MouseButton::Right,
+            count: 1,
+            allow_coordinate_fallback: false,
+        } => Some(Duration::from_millis(700)),
+        _ => None,
+    }
+}
+
+fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), ProtocolError> {
+    let valid = match action {
+        Action::Click { .. } => click_duration(action).is_some(),
         Action::Drag {
             button: MouseButton::Left,
             ..
@@ -1321,7 +1378,7 @@ fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), Protocol
 struct Media {
     audio: JoinHandle<()>,
     video: JoinHandle<()>,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "visionos"))]
     frames: video::Frames,
     _client: DisplayServiceClient<Wire>,
 }
@@ -1387,23 +1444,23 @@ impl Media {
             .await
             .map_err(|_| service_error())?
             .map_err(|_| service_error())?;
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "visionos"))]
         let frames = video::Frames::default();
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "visionos"))]
         let reader = frames.clone();
-        #[cfg(target_os = "ios")]
-        let decode = device.controls.is_some() && device.allow_dynamic_input;
+        #[cfg(any(target_os = "ios", target_os = "visionos"))]
+        let decode = device.live && device.allow_dynamic_input;
         let media = Self {
             audio: tokio::spawn(async move { while audio.recv().await.is_ok() {} }),
             video: tokio::spawn(async move {
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", target_os = "visionos"))]
                 if decode {
                     return reader.receive(&video, first).await;
                 }
                 drop(first);
                 while video.recv().await.is_ok() {}
             }),
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "visionos"))]
             frames,
             _client: client,
         };
@@ -1416,6 +1473,69 @@ impl Drop for Media {
     fn drop(&mut self) {
         self.audio.abort();
         self.video.abort();
+    }
+}
+
+struct HidContact {
+    client: UniversalHidServiceClient<Wire>,
+    x: u16,
+    y: u16,
+}
+
+impl HidContact {
+    async fn drag(
+        self,
+        slot: &mut Option<Self>,
+        end: (u16, u16),
+        cancellation: &CancellationToken,
+        deadline: i64,
+    ) -> Result<(), ProtocolError> {
+        let (start_x, start_y) = (self.x, self.y);
+        let contact = slot.insert(self);
+        for i in 0..=20 {
+            check_protocol_boundary(cancellation, deadline)?;
+            let t = i as f64 / 20.0;
+            contact.x = (start_x as f64 + (end.0 as f64 - start_x as f64) * t).round() as u16;
+            contact.y = (start_y as f64 + (end.1 as f64 - start_y as f64) * t).round() as u16;
+            contact
+                .client
+                .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, contact.x, contact.y, None)
+                .await
+                .map_err(|_| service_error())?;
+            if i < 20 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        contact.release().await?;
+        *slot = None;
+        Ok(())
+    }
+
+    async fn hold(self, slot: &mut Option<Self>, duration: Duration) -> Result<(), ProtocolError> {
+        // Keep the wire outside the cancellable future until lift succeeds.
+        let contact = slot.insert(self);
+        contact
+            .client
+            .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, contact.x, contact.y, None)
+            .await
+            .map_err(|_| service_error())?;
+        tokio::time::sleep(duration).await;
+        contact.release().await?;
+        *slot = None;
+        Ok(())
+    }
+
+    async fn finish(slot: &mut Option<Self>) {
+        if let Some(mut contact) = slot.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), contact.release()).await;
+        }
+    }
+
+    async fn release(&mut self) -> Result<(), ProtocolError> {
+        self.client
+            .send_touchscreen(TOUCHSCREEN_STATE_RELEASE, self.x, self.y, None)
+            .await
+            .map_err(|_| service_error())
     }
 }
 
@@ -1474,6 +1594,12 @@ impl IndigoInput {
         // A cancelled write may already have reached the device.
         self.held.push(key);
         self.send(key, ButtonState::Down).await
+    }
+
+    async fn hold(&mut self, key: IndigoKey, duration: Duration) -> Result<(), ProtocolError> {
+        self.press(key).await?;
+        tokio::time::sleep(duration).await;
+        self.release().await
     }
 
     async fn scroll(
@@ -1558,30 +1684,26 @@ async fn perform(
         device.input = Some(IndigoInput::new(client));
     }
     let record = device.last.clone().ok_or_else(stale)?;
-    let (_, live) =
-        if dynamic_input(action, device.allow_dynamic_input) && device.controls.is_some() {
-            capture_live(device).await?
-        } else {
-            capture(device).await?
-        };
+    let (_, live) = capture(device).await?;
     let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
     let Some(mut touch) = touch else {
         check_protocol_boundary(cancellation, deadline)?;
         let input = device.input.as_mut().ok_or_else(service_error)?;
         *started = true;
         if let Some(display) = contact_display {
-            input
-                .press(IndigoKey::Contact {
-                    display,
-                    x: point.x,
-                    y: point.y,
-                })
-                .await?;
-            if let Action::Scroll { direction, .. } = action {
-                input.scroll(direction, &record.displays[0]).await?;
-            } else {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            let key = IndigoKey::Contact {
+                display,
+                x: point.x,
+                y: point.y,
+            };
+            if let Some(duration) = click_duration(action) {
+                return input.hold(key, duration).await;
             }
+            let Action::Scroll { direction, .. } = action else {
+                return Err(service_error());
+            };
+            input.press(key).await?;
+            input.scroll(direction, &record.displays[0]).await?;
             return input.release().await;
         }
         if address_shortcut(action) {
@@ -1608,7 +1730,16 @@ async fn perform(
     check_protocol_boundary(cancellation, deadline)?;
     *started = true;
     match action {
-        Action::Click { .. } => touch.tap(x, y).await.map_err(|_| service_error()),
+        Action::Click { .. } => {
+            let duration = click_duration(action).ok_or_else(service_error)?;
+            HidContact {
+                client: touch,
+                x,
+                y,
+            }
+            .hold(&mut device.held_touch, duration)
+            .await
+        }
         Action::Drag { .. } | Action::Scroll { .. } => {
             let (end_x, end_y) = match (action, destination.as_ref()) {
                 (Action::Drag { .. }, Some(to)) => hid_point(to, display),
@@ -1620,17 +1751,25 @@ async fn perform(
                 },
                 _ => return Err(stale()),
             };
-            touch
-                .drag(x, y, end_x, end_y, 20, 10)
-                .await
-                .map_err(|_| service_error())
+            HidContact {
+                client: touch,
+                x,
+                y,
+            }
+            .drag(
+                &mut device.held_touch,
+                (end_x, end_y),
+                cancellation,
+                deadline,
+            )
+            .await
         }
         Action::Press { key, .. } => {
             let code = match key.as_str() {
                 "backspace" => 0x2a,
                 _ => 0x29,
             };
-            keyboard(device, &[code]).await
+            keyboard(device, &[code], cancellation, deadline).await
         }
         Action::TypeText { text, .. } if direct_text(action) => {
             let input = device.input.as_mut().ok_or_else(service_error)?;
@@ -1670,7 +1809,7 @@ async fn perform(
                 .await
                 .map_err(|_| service_error())?;
             check_protocol_boundary(cancellation, deadline)?;
-            keyboard(device, &[0xe3, 0x19]).await?;
+            keyboard(device, &[0xe3, 0x19], cancellation, deadline).await?;
             if matches!(
                 action,
                 Action::TypeText {
@@ -1679,7 +1818,7 @@ async fn perform(
                 }
             ) {
                 check_protocol_boundary(cancellation, deadline)?;
-                keyboard(device, &[0x28]).await?;
+                keyboard(device, &[0x28], cancellation, deadline).await?;
             }
             Ok(())
         }
@@ -1695,37 +1834,156 @@ fn hid_point(point: &NativePoint, display: &DisplayGeometry) -> (u16, u16) {
     (axis(point.x, display.width), axis(point.y, display.height))
 }
 
-async fn keyboard(device: &mut Device, usages: &[u16]) -> Result<(), ProtocolError> {
-    let mut client: UniversalHidServiceClient<Wire> = device
+struct HidKeyboard {
+    client: UniversalHidServiceClient<Wire>,
+    service: MainKeyboardService,
+}
+
+impl HidKeyboard {
+    async fn create(
+        mut client: UniversalHidServiceClient<Wire>,
+        pending: &mut Option<JoinHandle<Result<Self, ProtocolError>>>,
+        held: &mut Option<Self>,
+    ) -> Result<(), ProtocolError> {
+        // The constructor owns a remote service before it returns a handle.
+        // Keep its task outside the cancellable operation; it never sends keys.
+        let creation = pending.insert(tokio::spawn(async move {
+            let service = tokio::time::timeout(IO_TIMEOUT, client.create_main_keyboard())
+                .await
+                .map_err(|_| service_error())?
+                .map_err(|_| service_error())?;
+            Ok(Self { client, service })
+        }));
+        let result = creation.await;
+        // No suspension between consuming the task result and storing ownership.
+        *pending = None;
+        *held = Some(result.map_err(|_| service_error())??);
+        Ok(())
+    }
+
+    async fn finish_creation(
+        pending: &mut Option<JoinHandle<Result<Self, ProtocolError>>>,
+    ) -> Option<JoinHandle<()>> {
+        if let Some(creation) = pending.take() {
+            let mut cleanup = tokio::spawn(async move {
+                if let Ok(Ok(keyboard)) = creation.await {
+                    Self::finish(&mut Some(keyboard)).await;
+                }
+            });
+            // Return late cleanup ownership so transport shutdown can follow it.
+            // Runtime shutdown, missing identity, or failed I/O can prevent cleanup.
+            if tokio::time::timeout(Duration::from_millis(500), &mut cleanup)
+                .await
+                .is_err()
+            {
+                return Some(cleanup);
+            }
+        }
+        None
+    }
+
+    async fn finish(slot: &mut Option<Self>) {
+        if let Some(mut keyboard) = slot.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), keyboard.release()).await;
+        }
+    }
+
+    async fn release(&mut self) -> Result<(), ProtocolError> {
+        // The dependency resets first and attempts removal even if reset fails.
+        self.client
+            .remove_main_keyboard(&mut self.service)
+            .await
+            .map_err(|_| service_error())
+    }
+}
+
+async fn close_after_keyboard_cleanup(
+    runtime: Arc<Runtime>,
+    cleanup: Option<JoinHandle<()>>,
+    close: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
+    close_after_keyboard_cleanup_with_spawn(runtime, cleanup, close, |worker| {
+        std::thread::Builder::new()
+            .name("iphone-keyboard-cleanup".into())
+            .spawn(worker)
+    })
+    .await
+}
+
+async fn close_after_keyboard_cleanup_with_spawn(
+    runtime: Arc<Runtime>,
+    cleanup: Option<JoinHandle<()>>,
+    close: impl Future<Output = ()> + Send + 'static,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
+    if let Some(cleanup) = cleanup {
+        // Retain the runtime and adapter through ordinary executor destruction.
+        // Creation is bounded by IO_TIMEOUT and removal by 500 ms. The final
+        // runtime owner must drop outside Tokio, after block_on has returned.
+        let (send, receive) = std::sync::mpsc::sync_channel::<(Arc<Runtime>, JoinHandle<()>, _)>(1);
+        let worker = spawn(Box::new(move || {
+            if let Ok((runtime, cleanup, close)) = receive.recv() {
+                runtime.block_on(async move {
+                    let _ = cleanup.await;
+                    close.await;
+                });
+            }
+        }));
+        // Do not put ownership into a closure that spawn may discard on error.
+        let payload = (runtime, cleanup, close);
+        let (error, (_runtime, cleanup, close)) = match worker {
+            Ok(worker) => match send.send(payload) {
+                Ok(()) => return Ok(Some(worker)),
+                Err(payload) => (
+                    std::io::Error::other("keyboard cleanup worker stopped before handoff"),
+                    payload.0,
+                ),
+            },
+            Err(error) => (error, payload),
+        };
+        // Resource exhaustion costs a bounded foreground wait, not lost cleanup.
+        let _ = cleanup.await;
+        close.await;
+        Err(error)
+    } else {
+        close.await;
+        Ok(None)
+    }
+}
+
+async fn keyboard(
+    device: &mut Device,
+    usages: &[u16],
+    cancellation: &CancellationToken,
+    deadline: i64,
+) -> Result<(), ProtocolError> {
+    let client: UniversalHidServiceClient<Wire> = device
         .rsd
         .connect(&mut device.adapter)
         .await
         .map_err(|_| service_error())?;
-    let mut service: MainKeyboardService = client
-        .create_main_keyboard()
+    check_protocol_boundary(cancellation, deadline)?;
+    HidKeyboard::create(
+        client,
+        &mut device.creating_keyboard,
+        &mut device.held_keyboard,
+    )
+    .await?;
+    let keyboard = device.held_keyboard.as_mut().ok_or_else(service_error)?;
+    check_protocol_boundary(cancellation, deadline)?;
+    let usages = usages
+        .iter()
+        .map(|code| KeyboardUsage::new(*code))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| service_error())?;
+    keyboard
+        .client
+        .set_main_keyboard_usages(&mut keyboard.service, usages)
         .await
         .map_err(|_| service_error())?;
-    let result = async {
-        let usages = usages
-            .iter()
-            .map(|code| KeyboardUsage::new(*code))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| service_error())?;
-        client
-            .set_main_keyboard_usages(&mut service, usages)
-            .await
-            .map_err(|_| service_error())?;
-        client
-            .reset_main_keyboard(&mut service)
-            .await
-            .map_err(|_| service_error())
-    }
-    .await;
-    let cleanup = client
-        .remove_main_keyboard(&mut service)
-        .await
-        .map_err(|_| service_error());
-    result.and(cleanup)
+    keyboard.release().await?;
+    device.held_keyboard = None;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1794,6 +2052,616 @@ mod tests {
             .await
             .unwrap();
         (IndigoInput::new(IndigoHidClient::new(xpc)), rx)
+    }
+
+    async fn keyboard_peer(peer: tokio::io::DuplexStream) -> Vec<String> {
+        keyboard_peer_paused(peer, None).await
+    }
+
+    async fn keyboard_peer_paused(
+        mut peer: tokio::io::DuplexStream,
+        mut confirmation: Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<bool>,
+        )>,
+    ) -> Vec<String> {
+        use idevice::xpc::{XPCMessage, XPCObject};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut magic = [0; 24];
+        peer.read_exact(&mut magic).await.unwrap();
+        let mut surface = None;
+        let mut events = Vec::new();
+        loop {
+            let mut header = [0; 9];
+            if peer.read_exact(&mut header).await.is_err() {
+                break;
+            }
+            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let mut bytes = vec![0; length];
+            peer.read_exact(&mut bytes).await.unwrap();
+            if header[3] == 8 {
+                // HTTP/2 WINDOW_UPDATE
+                continue;
+            }
+            assert_eq!(header[3], 0); // HTTP/2 DATA
+            let message = XPCMessage::decode(&bytes).unwrap().message.unwrap();
+            let payload = message.as_dictionary().unwrap()["payload"]
+                .as_dictionary()
+                .unwrap();
+            let operation = payload.keys().next().unwrap().clone();
+            let response = match operation.as_str() {
+                "createService" => {
+                    let created = payload["createService"].as_dictionary().unwrap()["_0"].clone();
+                    let id = created.as_dictionary().unwrap()["_ServiceID"].clone();
+                    surface = Some(created);
+                    Some(idevice::xpc!({ "serviceID": id }))
+                }
+                "connectedServices" => {
+                    // This request proves creation was acknowledged, but the
+                    // dependency cannot return its handle until we reply.
+                    if let Some((entered, resume)) = confirmation.take() {
+                        entered.send(()).unwrap();
+                        if !resume.await.unwrap_or(true) {
+                            surface = None;
+                        }
+                    }
+                    Some(idevice::xpc!({
+                        "connectedServices": XPCObject::Array(surface.iter().cloned().collect())
+                    }))
+                }
+                "removeService" => {
+                    surface = None;
+                    None
+                }
+                "send" | "resetGestureState" => None,
+                _ => panic!("unexpected synthetic HID operation"),
+            };
+            events.push(operation);
+            if let Some(response) = response {
+                let bytes = XPCMessage::new(None, Some(response), Some(1))
+                    .encode(1)
+                    .unwrap();
+                let mut header = vec![0, 0, 0, 0, 0, 0, 0, 0, 3];
+                header[..3].copy_from_slice(&u32::to_be_bytes(bytes.len() as u32)[1..]);
+                if peer.write_all(&header).await.is_err() || peer.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn keyboard_creation_cleanup_survives_stop_before_handle_return() {
+        let runtime = Arc::new(Runtime::new().unwrap());
+        runtime.block_on(async {
+            for mode in ["cancel", "deadline", "late", "late_deadline", "late_error", "ready", "confirmation_error"] {
+                let (tx, peer) = tokio::io::duplex(65536);
+                let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                let (resume, resume_rx) = tokio::sync::oneshot::channel();
+                let mock = tokio::spawn(keyboard_peer_paused(
+                    peer,
+                    Some((entered_tx, resume_rx)),
+                ));
+                let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+                    .await
+                    .unwrap();
+                let mut pending = None;
+                let mut held = None;
+                let token = CancellationToken::default();
+                let expired = matches!(mode, "deadline" | "late_deadline");
+                let confirm = !matches!(mode, "confirmation_error" | "late_error");
+                {
+                    let operation = async {
+                        HidKeyboard::create(
+                            UniversalHidServiceClient::new(xpc),
+                            &mut pending,
+                            &mut held,
+                        ).await?;
+                        check_protocol_boundary(&token, i64::MAX)?;
+                        let keyboard = held.as_mut().unwrap();
+                        keyboard.client.set_main_keyboard_usages(
+                            &mut keyboard.service,
+                            [KeyboardUsage::new(0x19).unwrap()],
+                        ).await.map_err(|_| service_error())
+                    };
+                    tokio::pin!(operation);
+                    tokio::select! {
+                        result = &mut operation => panic!("creation returned before confirmation: {result:?}"),
+                        result = tokio::time::timeout(Duration::from_secs(2), entered) => result.unwrap().unwrap(),
+                    }
+                    if !expired {
+                        token.cancel();
+                    }
+                    // Expire only after the peer proves remote creation reached
+                    // confirmation; confirmation stays blocked throughout.
+                    let deadline = if expired { now_ms() - 1 } else { i64::MAX };
+                    let result = bounded(&token, deadline, &mut operation).await;
+                    if expired {
+                        assert!(matches!(result, Err(ProtocolError::ObservationExpired)));
+                    } else {
+                        assert!(matches!(result, Err(ProtocolError::ObservationCancelled)));
+                    }
+                }
+                assert!(held.is_none());
+                if matches!(mode, "late" | "late_deadline" | "late_error") {
+                    // Do not unblock creation until the bounded foreground
+                    // cleanup has returned. The cleanup owner must outlive it.
+                    let cleanup = tokio::time::timeout(Duration::from_secs(2), HidKeyboard::finish_creation(&mut pending))
+                        .await.unwrap();
+                    let completion = cleanup.as_ref().unwrap().abort_handle();
+                    let (closed, mut close_seen) = tokio::sync::oneshot::channel();
+                    // Exercise the same teardown ordering as run(). This
+                    // callback stands for adapter.close(), which kills the wire.
+                    let _ = tokio::time::timeout(Duration::from_secs(1), close_after_keyboard_cleanup(
+                        runtime.clone(),
+                        cleanup,
+                        async move {
+                            assert!(completion.is_finished(), "transport closed before cleanup finished");
+                            closed.send(()).unwrap();
+                        },
+                    )).await.unwrap().unwrap();
+                    assert!(matches!(close_seen.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
+                        "adapter closed before late confirmation and keyboard removal");
+                    resume.send(confirm).unwrap();
+                    tokio::time::timeout(Duration::from_secs(2), close_seen).await.unwrap().unwrap();
+                } else {
+                    resume.send(confirm).unwrap();
+                    if mode == "ready" {
+                        tokio::time::timeout(Duration::from_secs(2), async {
+                            while !pending.as_ref().unwrap().is_finished() {
+                                tokio::task::yield_now().await;
+                            }
+                        }).await.unwrap();
+                    }
+                    let _ = HidKeyboard::finish_creation(&mut pending).await;
+                }
+                HidKeyboard::finish(&mut held).await;
+                let events = tokio::time::timeout(Duration::from_secs(2), mock)
+                    .await.unwrap().unwrap();
+                let expected = if !confirm {
+                    vec!["createService", "connectedServices", "removeService"]
+                } else {
+                    vec!["createService", "connectedServices", "resetGestureState", "removeService", "connectedServices"]
+                };
+                assert_eq!(events, expected, "mode: {mode}");
+                assert!(pending.is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn keyboard_cleanup_spawn_failure_still_finishes_and_closes() {
+        let runtime = Arc::new(Runtime::new().unwrap());
+        runtime.block_on(async {
+            for fail_spawn in [true, false] {
+                let (release, released) = tokio::sync::oneshot::channel();
+                let cleanup = tokio::spawn(async move {
+                    released.await.unwrap();
+                });
+                let completion = cleanup.abort_handle();
+                let (closed, mut close_seen) = tokio::sync::oneshot::channel();
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    close_after_keyboard_cleanup_with_spawn(
+                        runtime.clone(),
+                        Some(cleanup),
+                        async move {
+                            assert!(
+                                completion.is_finished(),
+                                "fallback closed before cleanup finished"
+                            );
+                            closed.send(()).unwrap();
+                        },
+                        move |worker| {
+                            release.send(()).unwrap();
+                            drop(worker);
+                            if fail_spawn {
+                                Err(std::io::Error::other("injected thread spawn failure"))
+                            } else {
+                                // A worker that exits before accepting the payload.
+                                std::thread::Builder::new().spawn(|| {})
+                            }
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+                assert!(result.is_err());
+                assert!(
+                    close_seen.try_recv().is_ok(),
+                    "spawn failure dropped cleanup/close payload"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn keyboard_cleanup_survives_disconnecting_runtime_owner() {
+        let runtime = Arc::new(Runtime::new().unwrap());
+        let weak = Arc::downgrade(&runtime);
+        let (closed, close_seen) = std::sync::mpsc::channel();
+        let (resume, worker) = runtime.block_on(async {
+            let (tx, peer) = tokio::io::duplex(65536);
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (resume, resume_rx) = tokio::sync::oneshot::channel();
+            let mock = tokio::spawn(keyboard_peer_paused(peer, Some((entered_tx, resume_rx))));
+            let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire).await.unwrap();
+            let mut pending = None;
+            let mut held = None;
+            let token = CancellationToken::default();
+            {
+                let operation = bounded(&token, i64::MAX, HidKeyboard::create(
+                    UniversalHidServiceClient::new(xpc), &mut pending, &mut held,
+                ));
+                tokio::pin!(operation);
+                tokio::select! {
+                    result = &mut operation => panic!("creation returned before confirmation: {result:?}"),
+                    result = entered => result.unwrap(),
+                }
+                token.cancel();
+                assert!(matches!(operation.await, Err(ProtocolError::ObservationCancelled)));
+            }
+            let cleanup = HidKeyboard::finish_creation(&mut pending).await;
+            assert!(cleanup.is_some());
+            let worker = close_after_keyboard_cleanup(runtime.clone(), cleanup, async move {
+                let events = mock.await.unwrap();
+                closed.send(events).unwrap();
+            }).await.unwrap().unwrap();
+            assert!(matches!(close_seen.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+            (resume, worker)
+        });
+        // Disconnect/reconnect drops the caller's last executor/runtime owner.
+        drop(runtime);
+        assert!(
+            weak.upgrade().is_some(),
+            "disconnect destroyed runtime before late keyboard cleanup"
+        );
+        resume.send(true).unwrap();
+        let events = close_seen.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            events,
+            [
+                "createService",
+                "connectedServices",
+                "resetGestureState",
+                "removeService",
+                "connectedServices"
+            ]
+        );
+        worker.join().unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "cleanup retained the runtime after completion"
+        );
+    }
+
+    #[test]
+    fn keyboard_creation_transfers_ownership_or_clears_failed_task() {
+        Runtime::new().unwrap().block_on(async {
+            for confirm in [true, false] {
+                let (tx, peer) = tokio::io::duplex(65536);
+                let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                let (resume, resume_rx) = tokio::sync::oneshot::channel();
+                let mock = tokio::spawn(keyboard_peer_paused(peer, Some((entered_tx, resume_rx))));
+                resume.send(confirm).unwrap();
+                let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+                    .await
+                    .unwrap();
+                let mut pending = None;
+                let mut held = None;
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    HidKeyboard::create(
+                        UniversalHidServiceClient::new(xpc),
+                        &mut pending,
+                        &mut held,
+                    ),
+                )
+                .await
+                .unwrap();
+                entered.await.unwrap();
+                assert_eq!(result.is_ok(), confirm);
+                assert_eq!(held.is_some(), confirm);
+                assert!(pending.is_none());
+                // A failed task must not be polled a second time by teardown.
+                let _ = HidKeyboard::finish_creation(&mut pending).await;
+                HidKeyboard::finish(&mut held).await;
+                let events = tokio::time::timeout(Duration::from_secs(2), mock)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(events.iter().filter(|op| *op == "createService").count(), 1);
+                assert_eq!(events.iter().filter(|op| *op == "removeService").count(), 1);
+                assert!(!events.iter().any(|op| op == "send"));
+            }
+        });
+    }
+
+    #[test]
+    fn keyboard_cleanup_resets_and_removes_after_cancellation_deadline_error_or_completion() {
+        Runtime::new().unwrap().block_on(async {
+            for mode in ["cancel", "deadline", "error", "complete"] {
+                let (tx, peer) = tokio::io::duplex(65536);
+                let mock = tokio::spawn(keyboard_peer(peer));
+                let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+                    .await
+                    .unwrap();
+                let mut client = UniversalHidServiceClient::new(xpc);
+                let service = client.create_main_keyboard().await.unwrap();
+                let mut held = Some(HidKeyboard { client, service });
+                let token = CancellationToken::default();
+                let keyboard = held.as_mut().unwrap();
+                keyboard
+                    .client
+                    .set_main_keyboard_usages(
+                        &mut keyboard.service,
+                        [
+                            KeyboardUsage::new(0xe3).unwrap(),
+                            KeyboardUsage::new(0x19).unwrap(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                let result = bounded(&token, i64::MAX, async {
+                    match mode {
+                        "cancel" => token.cancel(),
+                        "deadline" => {
+                            return bounded(&token, now_ms() - 1, std::future::pending()).await;
+                        }
+                        "error" => return Err(service_error()),
+                        "complete" => {
+                            held.as_mut().unwrap().release().await?;
+                            held = None;
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                    std::future::pending().await
+                })
+                .await;
+                match mode {
+                    "cancel" => assert!(matches!(result, Err(ProtocolError::ObservationCancelled))),
+                    "deadline" => assert!(matches!(result, Err(ProtocolError::ObservationExpired))),
+                    "error" => assert!(matches!(result, Err(ProtocolError::Executor(_)))),
+                    _ => {
+                        result.unwrap();
+                        assert!(held.is_none());
+                    }
+                }
+                HidKeyboard::finish(&mut held).await;
+                assert!(held.is_none());
+                assert_eq!(
+                    mock.await.unwrap(),
+                    [
+                        "createService",
+                        "connectedServices",
+                        "send",
+                        "resetGestureState",
+                        "removeService",
+                        "connectedServices"
+                    ]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn drag_cleanup_balances_contact_after_cancellation_deadline_error_or_completion() {
+        use tokio::io::AsyncReadExt;
+        Runtime::new().unwrap().block_on(async {
+            for mode in ["cancel", "deadline", "error", "complete"] {
+                let (tx, mut peer) = tokio::io::duplex(65536);
+                let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+                    .await
+                    .unwrap();
+                let touch = HidContact {
+                    client: UniversalHidServiceClient::new(xpc),
+                    x: 75,
+                    y: 450,
+                };
+                let mut held = None;
+                let token = CancellationToken::default();
+                let mut bytes = Vec::new();
+                let result = {
+                    let drag = touch.drag(&mut held, (275, 650), &token, i64::MAX);
+                    tokio::pin!(drag);
+                    tokio::select! {
+                        result = &mut drag => panic!("drag ended before first contact: {result:?}"),
+                        _ = async {
+                            while !bytes.windows(8).any(|w| w[..4] == [9, 1, 5, TOUCHSCREEN_STATE_CONTACT]) {
+                                assert_ne!(peer.read_buf(&mut bytes).await.unwrap(), 0);
+                            }
+                        } => {}
+                    }
+                    // Expire only after a contact reaches the mock wire, regardless
+                    // of how long the scheduler took to begin the drag.
+                    let deadline = if mode == "deadline" { now_ms() - 1 } else { i64::MAX };
+                    bounded(&token, deadline, async {
+                        tokio::try_join!(&mut drag, async {
+                            if mode == "cancel" {
+                                token.cancel();
+                            }
+                            if mode == "error" {
+                                return Err(service_error());
+                            }
+                            Ok(())
+                        })?;
+                        Ok(())
+                    })
+                    .await
+                };
+                match mode {
+                    "cancel" => assert!(matches!(result, Err(ProtocolError::ObservationCancelled))),
+                    "deadline" => assert!(matches!(result, Err(ProtocolError::ObservationExpired))),
+                    "error" => assert!(matches!(result, Err(ProtocolError::Executor(_)))),
+                    _ => {
+                        result.unwrap();
+                        assert!(held.is_none());
+                    }
+                }
+                HidContact::finish(&mut held).await;
+                peer.read_to_end(&mut bytes).await.unwrap();
+                let reports: Vec<_> = bytes.windows(8).filter(|w| w[..3] == [9, 1, 5]).collect();
+                let states: Vec<_> = reports.iter().map(|w| w[3]).collect();
+                assert_eq!(states.last(), Some(&TOUCHSCREEN_STATE_RELEASE));
+                assert!(
+                    states[..states.len() - 1]
+                        .iter()
+                        .all(|state| *state == TOUCHSCREEN_STATE_CONTACT)
+                );
+                assert_eq!(
+                    &reports[reports.len() - 1][4..],
+                    &reports[reports.len() - 2][4..]
+                );
+                if mode == "complete" {
+                    assert_eq!(states.len(), 22);
+                    assert_eq!(&reports.last().unwrap()[4..], &[19, 1, 138, 2]);
+                } else {
+                    assert!(states.len() >= 2 && states.len() < 22);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn long_press_requires_one_right_click_without_coordinate_fallback() {
+        let click = |count| Action::Click {
+            button: MouseButton::Right,
+            count,
+            allow_coordinate_fallback: false,
+        };
+        assert!(validate_action(&click(1), false).is_ok());
+        assert_eq!(click_duration(&click(1)), Some(Duration::from_millis(700)));
+        for count in [0, 2, 3] {
+            assert!(validate_action(&click(count), false).is_err());
+        }
+        assert!(
+            validate_action(
+                &Action::Click {
+                    button: MouseButton::Middle,
+                    count: 1,
+                    allow_coordinate_fallback: false
+                },
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn long_press_lifts_once_at_the_same_point_on_completion_or_cancellation() {
+        use tokio::io::AsyncReadExt;
+        Runtime::new().unwrap().block_on(async {
+            let duration = click_duration(&Action::Click {
+                button: MouseButton::Right,
+                count: 1,
+                allow_coordinate_fallback: false,
+            })
+            .unwrap();
+            for cancel in [false, true] {
+                let (tx, mut peer) = tokio::io::duplex(8192);
+                let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+                    .await
+                    .unwrap();
+                let contact = HidContact {
+                    client: UniversalHidServiceClient::new(xpc),
+                    x: 75,
+                    y: 450,
+                };
+                let (input, mut secondary) = indigo_wire().await;
+                let key = IndigoKey::Contact {
+                    display: 2,
+                    x: 75,
+                    y: 450,
+                };
+                let (mut down, mut down_wire) = indigo_wire().await;
+                down.send(key, ButtonState::Down).await.unwrap();
+                drop(down);
+                let mut expected_down = Vec::new();
+                down_wire.read_to_end(&mut expected_down).await.unwrap();
+                let mut bytes = Vec::new();
+                let mut actual = if cancel {
+                    vec![0; expected_down.len()]
+                } else {
+                    Vec::new()
+                };
+                let mut hid = None;
+                let mut indigo = Some(input);
+                let token = CancellationToken::default();
+                let start = std::time::Instant::now();
+                let hold_duration = if cancel { Duration::MAX } else { duration };
+                let result = bounded(&token, i64::MAX, async {
+                    tokio::try_join!(
+                        contact.hold(&mut hid, hold_duration),
+                        indigo.as_mut().unwrap().hold(key, hold_duration),
+                        async {
+                            if cancel {
+                                tokio::time::timeout(Duration::from_secs(2), async {
+                                    let mut preface = [0; 24];
+                                    peer.read_exact(&mut preface).await?;
+                                    bytes.extend_from_slice(&preface);
+                                    loop {
+                                        let mut header = [0; 9];
+                                        peer.read_exact(&mut header).await?;
+                                        let length = u32::from_be_bytes([
+                                            0, header[0], header[1], header[2],
+                                        ])
+                                            as usize;
+                                        let mut frame = vec![0; length];
+                                        peer.read_exact(&mut frame).await?;
+                                        bytes.extend_from_slice(&header);
+                                        bytes.extend_from_slice(&frame);
+                                        if frame.windows(8).any(|w| {
+                                            w == [9, 1, 5, TOUCHSCREEN_STATE_CONTACT, 75, 0, 194, 1]
+                                        }) {
+                                            break;
+                                        }
+                                    }
+                                    secondary.read_exact(&mut actual).await?;
+                                    assert_eq!(actual, expected_down);
+                                    Ok::<(), std::io::Error>(())
+                                })
+                                .await
+                                .unwrap()
+                                .unwrap();
+                                token.cancel();
+                            }
+                            Ok(())
+                        }
+                    )?;
+                    Ok(())
+                })
+                .await;
+                if cancel {
+                    assert!(matches!(result, Err(ProtocolError::ObservationCancelled)));
+                } else {
+                    result.as_ref().unwrap();
+                    assert!(start.elapsed() >= duration);
+                }
+                HidContact::finish(&mut hid).await;
+                IndigoInput::finish(&mut indigo, result.is_ok()).await;
+                drop(indigo);
+                peer.read_to_end(&mut bytes).await.unwrap();
+                let states: Vec<_> = bytes
+                    .windows(8)
+                    .filter(|w| w[..3] == [9, 1, 5] && w[4..] == [75, 0, 194, 1])
+                    .map(|w| w[3])
+                    .collect();
+                assert_eq!(
+                    states,
+                    [TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE]
+                );
+                let (mut expected, mut reference) = indigo_wire().await;
+                expected.send(key, ButtonState::Down).await.unwrap();
+                expected.send(key, ButtonState::Up).await.unwrap();
+                drop(expected);
+                let mut events = Vec::new();
+                reference.read_to_end(&mut events).await.unwrap();
+                secondary.read_to_end(&mut actual).await.unwrap();
+                assert!(actual == events);
+            }
+        });
     }
 
     #[test]
@@ -2066,6 +2934,11 @@ mod tests {
         );
         for action in [
             tap,
+            Action::Click {
+                button: MouseButton::Right,
+                count: 1,
+                allow_coordinate_fallback: false,
+            },
             scroll,
             shortcut,
             Action::Press {

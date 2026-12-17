@@ -9,6 +9,8 @@ publish = false
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+uniffi = { package = "uniffi_core", version = "=0.32.1" }
+uniffi_macros = "=0.32.1"
 praefectus = { path = "../..", features = ["iphone"] }
 ed25519-dalek = "3"
 hex = "0.4"

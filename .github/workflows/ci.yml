@@ -60,6 +60,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.99.1 --profile minimal
+      - run: cargo install cargo-eqswift --locked --version 0.2.0
       - run: bash native/iphone/build.sh aarch64-apple-ios-sim
       - run: bash native/iphone/build.sh aarch64-apple-ios
 

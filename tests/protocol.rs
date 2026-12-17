@@ -371,11 +371,11 @@ fn contended_execution_lock_respects_deadline_without_dispatch() {
         .write(true)
         .open(ledger.with_extension("lock"))
         .unwrap();
-    fs4::FileExt::lock(&lock).unwrap();
+    lock.lock().unwrap();
     let (done, wait) = std::sync::mpsc::channel::<()>();
     let release = std::thread::spawn(move || {
         let _ = wait.recv_timeout(Duration::from_secs(30));
-        fs4::FileExt::unlock(&lock).unwrap();
+        lock.unlock().unwrap();
     });
 
     let mut request = request("contended-deadline");
@@ -417,7 +417,7 @@ fn contended_execution_lock_respects_cancellation() {
         .write(true)
         .open(ledger.with_extension("lock"))
         .unwrap();
-    fs4::FileExt::lock(&lock).unwrap();
+    lock.lock().unwrap();
     let cancellation = CancellationToken::default();
     let signal = cancellation.clone();
     let (done, wait) = std::sync::mpsc::channel::<()>();
@@ -425,7 +425,7 @@ fn contended_execution_lock_respects_cancellation() {
         std::thread::sleep(Duration::from_millis(100));
         signal.cancel();
         let _ = wait.recv_timeout(Duration::from_secs(30));
-        fs4::FileExt::unlock(&lock).unwrap();
+        lock.unlock().unwrap();
     });
 
     let started = Instant::now();

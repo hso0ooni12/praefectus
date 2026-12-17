@@ -2,19 +2,6 @@
 #import <CoreImage/CoreImage.h>
 #import <VideoToolbox/VideoToolbox.h>
 
-bool pf_jpeg_size(const uint8_t *bytes, size_t len, uint32_t *width, uint32_t *height) {
-    @autoreleasepool {
-        NSData *data = [NSData dataWithBytes:bytes length:len];
-        CIImage *image = [CIImage imageWithData:data];
-        if (!image) return false;
-        CGSize size = image.extent.size;
-        if (!(size.width > 0 && size.width <= 16384 && size.height > 0 && size.height <= 16384)) return false;
-        *width = (uint32_t)size.width;
-        *height = (uint32_t)size.height;
-        return true;
-    }
-}
-
 @interface PFVideo : NSObject {
     NSData *sets[3]; // VPS, SPS, PPS
     CMVideoFormatDescriptionRef format;

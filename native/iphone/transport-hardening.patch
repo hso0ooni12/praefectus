@@ -1,8 +1,8 @@
 diff --git a/src/iphone_transport/mod.rs b/src/iphone_transport/mod.rs
-index 88d0dde..e36fc75 100644
+index 88d0dde..45f136b 100644
 --- a/src/iphone_transport/mod.rs
 +++ b/src/iphone_transport/mod.rs
-@@ -8,36 +8,42 @@ use chacha20poly1305::{
+@@ -8,36 +8,76 @@ use chacha20poly1305::{
      ChaCha20Poly1305, Key, KeyInit, Nonce,
      aead::{Aead, Payload},
  };
@@ -47,10 +47,44 @@ index 88d0dde..e36fc75 100644
 +    }
 +    Ok(pin.as_bytes())
 +}
++
++/// Fixed, nonsensitive categories reported by the peer during pair setup.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
++#[serde(tag = "reason", rename_all = "snake_case")]
++pub enum PairingRejection {
++    Rejected,
++    Authentication,
++    Backoff { retry_after_seconds: Option<u64> },
++    UnknownPeer,
++    MaxPeers,
++    MaxTries,
++    Permission,
++    Ownership,
++    Access,
++    Unsupported,
++}
++
++/// Operation names only; never includes device responses or pairing material.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum PairingStage {
++    Request,
++    Response,
++    ResponseEnvelope,
++    Consent,
++    ChallengeData,
++    ChallengeEncoding,
++    ChallengeTlv,
++    ChallengeState,
++    ChallengeKey,
++    Pin,
++    Authentication,
++    SaveRecord,
++}
 
  pub struct RemotePairingClient<R: RpPairingSocketProvider> {
      inner: R,
-@@ -45,7 +51,7 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
+@@ -45,7 +85,7 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
      encrypted_sequence_number: u64,
      sending_host: String,
 
@@ -59,11 +93,13 @@ index 88d0dde..e36fc75 100644
      /// Used as PSK for the TLS tunnel and to derive per-message encryption keys.
      encryption_key: Vec<u8>,
 
-@@ -53,12 +59,12 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
+@@ -53,12 +93,14 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
      server_cipher: ChaCha20Poly1305,
 
      paired_peer_device: Option<PeerDevice>,
 +    authenticated: bool,
++    pairing_rejection: Option<PairingRejection>,
++    pairing_stage: PairingStage,
  }
 
  impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
@@ -74,7 +110,7 @@ index 88d0dde..e36fc75 100644
          let initial_key = vec![0u8; 32];
          let (client_cipher, server_cipher) = Self::derive_main_ciphers(&initial_key);
 
-@@ -67,10 +73,11 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -67,13 +109,26 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
              sequence_number: 0,
              encrypted_sequence_number: 0,
              sending_host: sending_host.to_string(),
@@ -84,10 +120,25 @@ index 88d0dde..e36fc75 100644
              server_cipher,
              paired_peer_device: None,
 +            authenticated: false,
++            pairing_rejection: None,
++            pairing_stage: PairingStage::Request,
          }
      }
 
-@@ -94,27 +101,16 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
++    #[cfg(any(target_os = "ios", target_os = "visionos", test))]
++    pub(crate) fn pairing_stage(&self) -> PairingStage {
++        self.pairing_stage
++    }
++
++    #[cfg(any(target_os = "ios", target_os = "visionos", test))]
++    pub(crate) fn pairing_rejection(&self) -> Option<PairingRejection> {
++        self.pairing_rejection
++    }
++
+     fn derive_main_ciphers(key: &[u8]) -> (ChaCha20Poly1305, ChaCha20Poly1305) {
+         let hk = Hkdf::<sha2::Sha512>::new(None, key);
+         let mut okm = [0u8; 32];
+@@ -94,27 +149,16 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          &self.encryption_key
      }
 
@@ -118,7 +169,7 @@ index 88d0dde..e36fc75 100644
      }
 
      /// Returns peer device info captured during this client's successful `pair()` flow.
-@@ -130,168 +126,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -130,168 +174,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          &mut self,
          pairing_file: &mut RpPairingFile,
      ) -> Result<(), IdeviceError> {
@@ -288,7 +339,7 @@ index 88d0dde..e36fc75 100644
      }
 
      pub async fn send_pair_verified_failed(&mut self) -> Result<(), IdeviceError> {
-@@ -311,50 +146,28 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -311,65 +194,83 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          Ok(())
      }
 
@@ -326,7 +377,15 @@ index 88d0dde..e36fc75 100644
 -
 -        debug!("Waiting for attemptPairVerify response");
          let response = self.inner.recv_plain().await?;
--
++        response
++            .get_by("response")
++            .and_then(|value| value.get_by("_1"))
++            .and_then(|value| value.get_by("handshake"))
++            .and_then(|value| value.get_by("_0"))
++            .cloned()
++            .ok_or_else(|| RemotePairingError::PairVerifyFailed.into())
++    }
+
 -        let response = response
 -            .as_dictionary()
 -            .and_then(|x| x.get("response"))
@@ -336,38 +395,60 @@ index 88d0dde..e36fc75 100644
 -            .and_then(|x| x.get("handshake"))
 -            .and_then(|x| x.as_dictionary())
 -            .and_then(|x| x.get("_0"));
--
++    /// Bootstrap only on the physically selected USB channel owned by `pair_iphone_over_usb`.
++    /// The public iPhone PIN cannot authenticate an untrusted network endpoint.
++    pub async fn pair<Fut>(
++        &mut self,
++        pairing_file: &mut RpPairingFile,
++        pin_callback: impl Fn() -> Fut,
++    ) -> Result<(), IdeviceError>
++    where
++        Fut: std::future::Future<Output = String>,
++    {
++        self.pair_trusted(pairing_file, pin_callback, false).await
++    }
+
 -        match response {
 -            Some(v) => Ok(v.to_owned()),
 -            None => Err(IdeviceError::UnexpectedResponse(
 -                "missing handshake response in attemptPairVerify".into(),
 -            )),
 -        }
-+        response
-+            .get_by("response")
-+            .and_then(|value| value.get_by("_1"))
-+            .and_then(|value| value.get_by("handshake"))
-+            .and_then(|value| value.get_by("_0"))
-+            .cloned()
-+            .ok_or_else(|| RemotePairingError::PairVerifyFailed.into())
++    /// Only for the same-device, interface-bound reflected connection owned by IphonePairing.
++    /// Unlike USB consent, this path always requires the owner-entered device PIN.
++    #[cfg(any(target_os = "ios", target_os = "visionos", test))]
++    pub(crate) async fn pair_local<Fut>(
++        &mut self,
++        pairing_file: &mut RpPairingFile,
++        pin_callback: impl Fn() -> Fut,
++    ) -> Result<(), IdeviceError>
++    where
++        Fut: std::future::Future<Output = String>,
++    {
++        self.pair_trusted(pairing_file, pin_callback, true).await
      }
 
-+    /// Bootstrap only on the physically selected USB channel owned by `pair_iphone_over_usb`.
-+    /// The public iPhone PIN cannot authenticate an untrusted network endpoint.
-     pub async fn pair<Fut>(
+-    pub async fn pair<Fut>(
++    async fn pair_trusted<Fut>(
          &mut self,
          pairing_file: &mut RpPairingFile,
-@@ -363,13 +176,24 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         pin_callback: impl Fn() -> Fut,
++        require_pin: bool,
+     ) -> Result<(), IdeviceError>
      where
          Fut: std::future::Future<Output = String>,
      {
+-        let (salt, public_key, pin) = self.request_pair_consent(pin_callback).await?;
 +        self.authenticated = false;
 +        self.encryption_key.clear();
 +        self.paired_peer_device = None;
-         let (salt, public_key, pin) = self.request_pair_consent(pin_callback).await?;
++        self.pairing_rejection = None;
++        let (salt, public_key, pin) = self.request_pair_consent(pin_callback, require_pin).await?;
++        self.pairing_stage = PairingStage::Authentication;
          let key = self.init_srp_context(&salt, &public_key, &pin).await?;
 -        let tlv = self.save_pair_record_on_peer(pairing_file, &key).await?;
 +        let mut staged_record = pairing_file.clone();
++        self.pairing_stage = PairingStage::SaveRecord;
 +        let tlv = self
 +            .save_pair_record_on_peer(&mut staged_record, &key)
 +            .await?;
@@ -385,7 +466,33 @@ index 88d0dde..e36fc75 100644
 
          Ok(())
      }
-@@ -417,14 +241,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -378,6 +279,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+     async fn request_pair_consent<Fut>(
+         &mut self,
+         pin_callback: impl Fn() -> Fut,
++        require_pin: bool,
+     ) -> Result<(Vec<u8>, Vec<u8>, String), IdeviceError>
+     where
+         Fut: std::future::Future<Output = String>,
+@@ -393,6 +295,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+             },
+         ]);
+         let tlv = R::serialize_bytes(&tlv);
++        self.pairing_stage = PairingStage::Request;
+         self.send_pairing_data(plist!({
+             "data": tlv,
+             "kind": "setupManualPairing",
+@@ -401,7 +304,9 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         }))
+         .await?;
+
++        self.pairing_stage = PairingStage::Response;
+         let response = self.inner.recv_plain().await?;
++        self.pairing_stage = PairingStage::ResponseEnvelope;
+         let response = match response
+             .get_by("event")
+             .and_then(|x| x.get_by("_0"))
+@@ -417,19 +322,18 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
 
          let mut pin = None;
 
@@ -398,20 +505,99 @@ index 88d0dde..e36fc75 100644
 -                .map(|x| x.to_string());
 -            return Err(RemotePairingError::PairingRejected(context.unwrap_or_default()).into());
 +        let pairing_data = match if response.contains_key("pairingRejectedWithError") {
++            self.pairing_rejection = Some(PairingRejection::Rejected);
 +            return Err(RemotePairingError::PairingRejected(String::new()).into());
          } else if response.get("awaitingUserConsent").is_some() {
-             pin = Some("000000".to_string());
+-            pin = Some("000000".to_string());
++            if !require_pin {
++                pin = Some("000000".to_string());
++            }
++            self.pairing_stage = PairingStage::Consent;
              Some(self.receive_pairing_data().await?)
-@@ -452,7 +270,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         } else {
+             // On Apple TV, we can get the pin now
++            self.pairing_stage = PairingStage::ChallengeData;
+             response
+                 .get_by("pairingData")
+                 .and_then(|x| x.get_by("_0"))
+@@ -444,15 +348,47 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+             }
+         };
+
+-        let tlv = tlv::deserialize_tlv8(&match R::deserialize_bytes(pairing_data) {
++        self.pairing_stage = PairingStage::ChallengeEncoding;
++        let bytes = match R::deserialize_bytes(pairing_data) {
+             Some(t) => t,
+             None => {
+                 return Err(IdeviceError::UnexpectedResponse(
+                     "failed to deserialize pairing data bytes in pair consent".into(),
                  ));
              }
-         })?;
+-        })?;
 -        debug!("Received pairingData response: {tlv:#?}");
++        };
++        self.pairing_stage = PairingStage::ChallengeTlv;
++        let tlv = tlv::deserialize_tlv8(&bytes)?;
++        if tlv::contains_component(&tlv, tlv::PairingDataComponentType::ErrorResponse) {
++            let code =
++                tlv::collect_component_data(&tlv, tlv::PairingDataComponentType::ErrorResponse);
++            let delay =
++                tlv::collect_component_data(&tlv, tlv::PairingDataComponentType::RetryDelay);
++            let retry_after_seconds = if (1..=8).contains(&delay.len()) {
++                let mut bytes = [0; 8];
++                bytes[..delay.len()].copy_from_slice(&delay);
++                Some(u64::from_le_bytes(bytes))
++            } else {
++                None
++            };
++            self.pairing_rejection = Some(match code.as_slice() {
++                [2] => PairingRejection::Authentication,
++                [3] => PairingRejection::Backoff {
++                    retry_after_seconds,
++                },
++                [4] => PairingRejection::UnknownPeer,
++                [5] => PairingRejection::MaxPeers,
++                [6] => PairingRejection::MaxTries,
++                [7] => PairingRejection::Permission,
++                [8] => PairingRejection::Ownership,
++                [9] => PairingRejection::Access,
++                [10] => PairingRejection::Unsupported,
++                _ => PairingRejection::Rejected,
++            });
++            return Err(RemotePairingError::PairingRejected(String::new()).into());
++        }
++        self.pairing_stage = PairingStage::ChallengeState;
 +        verify::require_state(&tlv, 2)?;
 
          let mut salt = Vec::new();
          let mut public_key = Vec::new();
-@@ -498,6 +316,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -464,23 +400,19 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+                 tlv::PairingDataComponentType::PublicKey => {
+                     public_key.extend(t.data);
+                 }
+-                tlv::PairingDataComponentType::ErrorResponse => {
+-                    warn!("Pairing data contained error response");
+-                    return Err(IdeviceError::UnexpectedResponse(
+-                        "pairing data contained error response during pair consent".into(),
+-                    ));
+-                }
+                 _ => {
+                     continue;
+                 }
+             }
+         }
+
++        self.pairing_stage = PairingStage::Pin;
+         let pin = match pin {
+             Some(p) => p,
+             None => pin_callback().await,
+         };
+
++        self.pairing_stage = PairingStage::ChallengeKey;
+         if salt.is_empty() || public_key.is_empty() {
+             warn!("Pairing data did not contain salt or public key");
+             return Err(IdeviceError::UnexpectedResponse(
+@@ -498,6 +430,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          public_key: &[u8],
          pin: &str,
      ) -> Result<Vec<u8>, IdeviceError> {
@@ -419,7 +605,7 @@ index 88d0dde..e36fc75 100644
          let client = SrpClient::<Sha512>::new(
              &G_3072, // PRIME_3072 + generator
          );
-@@ -510,14 +329,14 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -510,14 +443,14 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          let verifier = match client.process_reply(
              &a_private,
              "Pair-Setup".as_bytes(),
@@ -437,7 +623,7 @@ index 88d0dde..e36fc75 100644
                  return Err(RemotePairingError::SrpAuthFailed.into());
              }
          };
-@@ -562,8 +381,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -562,8 +495,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                  ));
              }
          })?;
@@ -447,7 +633,7 @@ index 88d0dde..e36fc75 100644
 
          let proof = match response
              .iter()
-@@ -580,8 +398,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -580,8 +512,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
 
          match verifier.verify_server(proof) {
              Ok(_) => Ok(verifier.key().to_vec()),
@@ -458,7 +644,7 @@ index 88d0dde..e36fc75 100644
                  Err(RemotePairingError::SrpAuthFailed.into())
              }
          }
-@@ -600,16 +418,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -600,16 +532,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          hk.expand(info, &mut setup_encryption_key)
              .expect("HKDF expand failed");
 
@@ -475,7 +661,15 @@ index 88d0dde..e36fc75 100644
 
          let hk = Hkdf::<Sha512>::new(Some(b"Pair-Setup-Controller-Sign-Salt"), encryption_key);
 
-@@ -672,7 +481,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -631,6 +554,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+             "btAddr": "11:22:33:44:55:66",
+             "mac": b"\x11\x22\x33\x44\x55\x66".to_vec(),
+             "remotepairing_serial_number": "AAAAAAAAAAAA",
++            "remotepairing_udid": "",
+             "accountID": pairing_file.identifier.as_str(),
+             "model": "computer-model",
+             "name": self.sending_host.as_str()
+@@ -672,7 +596,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          ) {
              Ok(c) => c,
              Err(e) => {
@@ -484,7 +678,7 @@ index 88d0dde..e36fc75 100644
                  return Err(RemotePairingError::ChachaEncryption(e).into());
              }
          };
-@@ -715,6 +524,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -715,6 +639,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          };
 
          let tlv = tlv::deserialize_tlv8(&response)?;
@@ -492,7 +686,7 @@ index 88d0dde..e36fc75 100644
 
          let mut encrypted_data = Vec::new();
          for t in tlv {
-@@ -740,11 +550,10 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -740,11 +665,10 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                      aad: b"",
                  },
              )
@@ -505,7 +699,7 @@ index 88d0dde..e36fc75 100644
          Ok(tlv)
      }
 
-@@ -754,6 +563,9 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -754,6 +678,9 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          &mut self,
          request: plist::Value,
      ) -> Result<plist::Value, IdeviceError> {
@@ -515,7 +709,7 @@ index 88d0dde..e36fc75 100644
          let plaintext = serde_json::to_vec(
              &plist::to_value(&request).map_err(|e| IdeviceError::InternalError(e.to_string()))?,
          )
-@@ -843,16 +655,13 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -843,16 +770,13 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
          });
 
          let response = self.send_receive_encrypted_request(request).await?;
@@ -533,7 +727,7 @@ index 88d0dde..e36fc75 100644
              })?;
 
          Ok(port as u16)
-@@ -899,14 +708,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+@@ -899,14 +823,9 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
              .and_then(|x| x.get_by("data"))
          {
              Ok(data.to_owned())
@@ -546,14 +740,66 @@ index 88d0dde..e36fc75 100644
 -                .map(|x| x.to_string());
 -            Err(RemotePairingError::PairingRejected(context.unwrap_or_default()).into())
 +        } else if response.get_by("pairingRejectedWithError").is_some() {
++            self.pairing_rejection = Some(PairingRejection::Rejected);
 +            Err(RemotePairingError::PairingRejected(String::new()).into())
          } else {
              Err(IdeviceError::UnexpectedResponse(
                  "pairing data response contained neither data nor rejection".into(),
-@@ -924,3 +727,98 @@ impl<R: RpPairingSocketProvider> std::fmt::Debug for RemotePairingClient<R> {
+@@ -924,3 +843,149 @@ impl<R: RpPairingSocketProvider> std::fmt::Debug for RemotePairingClient<R> {
              .finish()
      }
  }
++
++#[cfg(test)]
++mod local_consent_tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn local_consent_cannot_fall_back_to_the_usb_zero_pin() {
++        use std::cell::Cell;
++        for require_pin in [false, true] {
++            let (controller, device) = tokio::io::duplex(4096);
++            let mut client = RemotePairingClient::new(RpPairingSocket::new(controller), "test");
++            let mut peer = RpPairingSocket::new_device(device);
++            let callbacks = Cell::new(0);
++            let server =
++                async {
++                    peer.recv_plain().await.unwrap();
++                    peer.send_plain(plist!({"event":{"_0":{"awaitingUserConsent":{}}}}), 0)
++                        .await
++                        .unwrap();
++                    let data = tlv::serialize_tlv8(&[
++                        tlv::TLV8Entry {
++                            tlv_type: tlv::PairingDataComponentType::State,
++                            data: vec![2],
++                        },
++                        tlv::TLV8Entry {
++                            tlv_type: tlv::PairingDataComponentType::Salt,
++                            data: vec![1; 16],
++                        },
++                        tlv::TLV8Entry {
++                            tlv_type: tlv::PairingDataComponentType::PublicKey,
++                            data: vec![2; 32],
++                        },
++                    ]);
++                    peer.send_plain(plist!({"event":{"_0":{"pairingData":{"_0":{
++                    "data":RpPairingSocket::<tokio::io::DuplexStream>::serialize_bytes(&data)
++                }}}}}), 1).await.unwrap();
++                };
++            let consent = client.request_pair_consent(
++                || {
++                    callbacks.set(callbacks.get() + 1);
++                    async { "012345".to_string() }
++                },
++                require_pin,
++            );
++            let (_, result) = tokio::join!(server, consent);
++            let (_, _, pin) = result.unwrap();
++            assert_eq!(callbacks.get(), usize::from(require_pin));
++            assert_eq!(pin, if require_pin { "012345" } else { "000000" });
++        }
++    }
++}
 +
 +#[cfg(test)]
 +mod authentication_tests {

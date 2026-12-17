@@ -7,12 +7,17 @@ struct Picture {
     parts: HevcDepacketizer,
     next: Option<(u32, u16)>,
     timestamp: Option<u32>,
+    started: Option<Instant>,
     size: usize,
     bytes: Vec<u8>,
 }
 
 impl Picture {
-    fn push(&mut self, packet: &RtpPacket<'_>) -> Result<Option<Vec<u8>>, ()> {
+    fn push(
+        &mut self,
+        packet: &RtpPacket<'_>,
+        arrived: Instant,
+    ) -> Result<Option<(Vec<u8>, Instant)>, ()> {
         let seq = packet.sequence_number;
         self.size += packet.payload.len();
         if self.size > 4 * 1024 * 1024
@@ -25,6 +30,7 @@ impl Picture {
             *self = Self::default();
             return Err(());
         }
+        let started = *self.started.get_or_insert(arrived);
         self.timestamp = Some(packet.timestamp);
         self.next = Some((packet.ssrc, seq.wrapping_add(1)));
         self.parts.push(seq, packet.timestamp, packet.payload);
@@ -34,7 +40,8 @@ impl Picture {
         }
         self.size = 0;
         self.timestamp = None;
-        Ok(Some(std::mem::take(&mut self.bytes)))
+        self.started = None;
+        Ok(Some((std::mem::take(&mut self.bytes), started)))
     }
 }
 
@@ -42,27 +49,10 @@ fn fresh(frame: Instant, changed: Instant, now: Instant) -> bool {
     frame > changed && now.duration_since(frame) < Duration::from_millis(200)
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "visionos"))]
 pub(super) use apple::Frames;
 
-#[cfg(target_os = "ios")]
-pub(super) fn jpeg_size(bytes: &[u8]) -> Option<(i64, i64)> {
-    unsafe extern "C" {
-        fn pf_jpeg_size(bytes: *const u8, len: usize, width: *mut u32, height: *mut u32) -> bool;
-    }
-    if bytes.len() > 32 * 1024 * 1024
-        || !bytes.starts_with(&[0xff, 0xd8])
-        || !bytes.ends_with(&[0xff, 0xd9])
-    {
-        return None;
-    }
-    let (mut width, mut height) = (0, 0);
-    // The bridge borrows bytes and both output slots only for this call.
-    unsafe { pf_jpeg_size(bytes.as_ptr(), bytes.len(), &mut width, &mut height) }
-        .then_some((width.into(), height.into()))
-}
-
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "visionos"))]
 mod apple {
     use super::*;
     use idevice::core_device::{build_frame_ack, build_keyframe_request, build_rctl, is_rtcp};
@@ -116,6 +106,7 @@ mod apple {
         pub(crate) async fn receive(&self, socket: &UdpSocketHandle, mut datagram: UdpDatagram) {
             let mut picture = Picture::default();
             let start = Instant::now();
+            let mut arrived = start;
             let mut last_report = start;
             let mut first = None;
             let mut count = 0u16;
@@ -129,14 +120,16 @@ mod apple {
                     let port = datagram.source_port;
                     let seq = packet.sequence_number;
                     let base = *first.get_or_insert(seq);
-                    match picture.push(&packet) {
-                        Ok(Some(bytes)) => {
+                    match picture.push(&packet, arrived) {
+                        Ok(Some((bytes, arrived))) => {
                             if let Ok(mut slot) = self.0.lock() {
                                 let decoder = slot.get_or_insert_with(|| {
-                                    Decoder(unsafe { pf_video_new() }, Instant::now())
+                                    Decoder(unsafe { pf_video_new() }, arrived)
                                 });
                                 if !decoder.0.is_null() {
-                                    decoder.1 = Instant::now();
+                                    // Decode stale pictures for reference continuity; jpeg rejects
+                                    // them using the first packet's arrival, not completion time.
+                                    decoder.1 = arrived;
                                     unsafe {
                                         pf_video_push(decoder.0, bytes.as_ptr(), bytes.len())
                                     };
@@ -186,6 +179,7 @@ mod apple {
                 let Ok(next) = socket.recv().await else {
                     return;
                 };
+                arrived = Instant::now();
                 datagram = next;
             }
         }
@@ -198,26 +192,86 @@ mod tests {
 
     #[test]
     fn only_complete_pictures_survive_wrap_and_loss() {
+        let now = Instant::now();
         let mut picture = Picture::default();
         let mut packet =
             RtpPacket::parse(&[128, 100, 255, 255, 0, 0, 0, 1, 0, 0, 0, 2, 64, 1, 9]).unwrap();
-        assert_eq!(picture.push(&packet), Ok(None));
+        assert_eq!(picture.push(&packet, now), Ok(None));
         packet.sequence_number = 0;
         packet.marker = true;
         assert!(
             picture
-                .push(&packet)
+                .push(&packet, now)
                 .unwrap()
                 .unwrap()
+                .0
                 .ends_with(&[64, 1, 9])
         );
         packet.sequence_number = 2;
-        assert!(picture.push(&packet).is_err());
+        assert!(picture.push(&packet, now).is_err());
         packet.marker = false;
-        assert_eq!(picture.push(&packet), Ok(None));
+        assert_eq!(picture.push(&packet, now), Ok(None));
         packet.timestamp += 1;
         packet.sequence_number += 1;
-        assert!(picture.push(&packet).is_err());
+        assert!(picture.push(&packet, now).is_err());
+    }
+
+    #[test]
+    fn partial_picture_cannot_become_fresh_by_completing_after_input() {
+        let changed = Instant::now();
+        let completed = changed + Duration::from_millis(10);
+        let mut picture = Picture::default();
+        let mut packet =
+            RtpPacket::parse(&[128, 100, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 64, 1, 9]).unwrap();
+        for started in [changed - Duration::from_millis(1), changed] {
+            assert_eq!(picture.push(&packet, started), Ok(None));
+            packet.sequence_number += 1;
+            packet.marker = true;
+            let (bytes, arrived) = picture.push(&packet, completed).unwrap().unwrap();
+            assert!(!bytes.is_empty());
+            assert!(!fresh(arrived, changed, completed));
+            packet.sequence_number += 1;
+            packet.timestamp += 1;
+            packet.marker = false;
+        }
+        let started = changed + Duration::from_millis(1);
+        assert_eq!(picture.push(&packet, started), Ok(None));
+        packet.sequence_number += 1;
+        packet.marker = true;
+        let (_, arrived) = picture.push(&packet, completed).unwrap().unwrap();
+        assert!(fresh(arrived, changed, completed));
+    }
+
+    #[test]
+    fn partial_picture_expires_without_poisoning_next_picture() {
+        let changed = Instant::now();
+        let started = changed + Duration::from_millis(1);
+        let completed = started + Duration::from_millis(200);
+        let mut picture = Picture::default();
+        let mut packet =
+            RtpPacket::parse(&[128, 100, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 64, 1, 9]).unwrap();
+        assert_eq!(picture.push(&packet, started), Ok(None));
+        packet.sequence_number += 1;
+        packet.marker = true;
+        let (_, arrived) = picture.push(&packet, completed).unwrap().unwrap();
+        assert!(!fresh(arrived, changed, completed));
+
+        packet.sequence_number += 1;
+        packet.timestamp += 1;
+        let (_, arrived) = picture.push(&packet, completed).unwrap().unwrap();
+        assert!(fresh(arrived, changed, completed));
+
+        packet.sequence_number += 1;
+        packet.marker = false;
+        assert_eq!(picture.push(&packet, started), Ok(None));
+        packet.sequence_number += 2;
+        packet.marker = true;
+        assert!(picture.push(&packet, completed).is_err());
+        packet.sequence_number += 1;
+        packet.timestamp += 1;
+        let (bytes, arrived) = picture.push(&packet, completed).unwrap().unwrap();
+        assert_eq!(bytes, [0, 0, 0, 1, 64, 1, 9]);
+        assert!(fresh(arrived, changed, completed));
     }
 
     #[test]

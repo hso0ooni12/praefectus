@@ -1,4 +1,5 @@
 import CryptoKit
+import PraefectusHost
 import Security
 import SwiftUI
 import UniformTypeIdentifiers
@@ -7,10 +8,7 @@ private enum HostError: Error { case unavailable }
 
 private func bridge(_ object: [String: Any]) throws -> [String: Any] {
     let input = try JSONSerialization.data(withJSONObject: object)
-    guard let text = String(data: input, encoding: .utf8) else { throw HostError.unavailable }
-    let pointer = text.withCString { praefectus_iphone_call($0) }!
-    defer { praefectus_iphone_free(pointer) }
-    let output = Data(String(cString: pointer).utf8)
+    let output = phoneCall(input: input)
     guard let value = try JSONSerialization.jsonObject(with: output) as? [String: Any],
           value["ok"] as? Bool == true,
           let result = value["data"] as? [String: Any] else { throw HostError.unavailable }
@@ -187,7 +185,7 @@ private final class PhoneHost: ObservableObject {
     }
 
     func cancel() {
-        praefectus_iphone_cancel()
+        phoneCancel()
         status = "Stop requested. If dispatch began, inspect the phone before retrying."
     }
 
@@ -212,7 +210,7 @@ private final class PhoneHost: ObservableObject {
         guard !busy else { return }
         busy = true
         revoked = false
-        praefectus_iphone_begin()
+        phoneBegin()
         generation = UUID()
         let id = generation
         background = UIApplication.shared.beginBackgroundTask(withName: "One authorized phone operation") { [weak self] in

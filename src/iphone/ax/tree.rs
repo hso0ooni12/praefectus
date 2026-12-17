@@ -99,6 +99,7 @@ pub(super) fn decode(aux: &[u8]) -> Option<Vec<Control>> {
     )?;
     let response = Object::root(&inner)?;
     if response.class()? != "AXPTranslatorResponse"
+        || response.field("associatedRequestType")?.number()? != 11
         || response
             .field("error")
             .is_some_and(|v| v.number() != Some(0))
@@ -114,12 +115,19 @@ pub(super) fn decode(aux: &[u8]) -> Option<Vec<Control>> {
         return None;
     }
     let mut root = None;
+    let mut application = None;
     let mut nodes = HashMap::new();
     for record in records {
         let record = dump.resolve(record)?;
         match record.field("associatedRequestType")?.number()? {
-            4 => {
-                if root.replace(record.field("resultData")?.id()?).is_some() {
+            kind @ (1 | 4) => {
+                // A process-specific application token cannot establish foreground.
+                let slot = if kind == 4 {
+                    &mut root
+                } else {
+                    &mut application
+                };
+                if slot.replace(record.field("resultData")?.id()?).is_some() {
                     return None;
                 }
             }
@@ -133,6 +141,9 @@ pub(super) fn decode(aux: &[u8]) -> Option<Vec<Control>> {
         }
     }
     let root = root?;
+    if application.is_some_and(|id| id != root) {
+        return None;
+    }
     let mut stack = vec![root];
     let mut controls = Vec::new();
     let mut screen = None;

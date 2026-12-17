@@ -1,5 +1,5 @@
 //! Reference phone host bridge. The Swift host owns approval and the signing key.
-use std::ffi::{CStr, CString, c_char};
+uniffi_macros::setup_scaffolding!();
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -34,6 +34,9 @@ static STAGE: AtomicU8 = AtomicU8::new(0);
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    ValidatePairing {
+        pairing_plist: String,
+    },
     PrepareImage {
         port: u16,
         pairing_plist: String,
@@ -44,6 +47,13 @@ enum Command {
         ticket: String,
     },
     StartPairing,
+    StartLocalPairing {
+        port: u16,
+    },
+    SubmitLocalPairingPin {
+        identifier: String,
+        pin: String,
+    },
     PollPairing {
         identifier: String,
     },
@@ -130,6 +140,11 @@ fn prepare(
 }
 
 fn call(command: Command) -> Result<Value, ()> {
+    // Validation must not acquire operation locks, reset cancellation or contact a device.
+    if let Command::ValidatePairing { pairing_plist } = &command {
+        IphoneConfig::on_phone(49152, pairing_plist.as_bytes()).map_err(|_| ())?;
+        return Ok(json!({}));
+    }
     let mut host = HOST.lock().map_err(|_| ())?;
     let token = CANCELLATION
         .get_or_init(Mutex::default)
@@ -137,6 +152,9 @@ fn call(command: Command) -> Result<Value, ()> {
         .map_err(|_| ())?
         .clone();
     match command {
+        Command::ValidatePairing { .. } => {
+            unreachable!("validation returns before operation locks")
+        }
         Command::PrepareImage {
             port,
             pairing_plist,
@@ -191,6 +209,25 @@ fn call(command: Command) -> Result<Value, ()> {
             *slot = Some(pairing);
             Ok(data)
         }
+        Command::StartLocalPairing { port } => {
+            let mut slot = PAIRING.lock().map_err(|_| ())?;
+            if host.is_some() || slot.is_some() || IMAGE.lock().map_err(|_| ())?.is_some() {
+                return Err(());
+            }
+            let pairing = IphonePairing::start_local(port).map_err(|_| ())?;
+            let data = json!({"identifier":pairing.identifier,"port":pairing.port});
+            *slot = Some(pairing);
+            Ok(data)
+        }
+        Command::SubmitLocalPairingPin { identifier, pin } => {
+            let mut slot = PAIRING.lock().map_err(|_| ())?;
+            slot.as_mut()
+                .filter(|attempt| attempt.identifier == identifier)
+                .ok_or(())?
+                .submit_pin(pin)
+                .map_err(|_| ())?;
+            Ok(json!({}))
+        }
         Command::CancelPairing { identifier } => {
             let mut slot = PAIRING.lock().map_err(|_| ())?;
             if slot
@@ -212,6 +249,19 @@ fn call(command: Command) -> Result<Value, ()> {
                 Ok(Some(PairingUpdate::Connected)) => Ok(json!({"connected":true})),
                 Ok(Some(PairingUpdate::HandshakeAccepted)) => Ok(json!({"handshake":true})),
                 Ok(Some(PairingUpdate::Code(pin))) => Ok(json!({"pin":pin})),
+                Ok(Some(PairingUpdate::PinRequired)) => Ok(json!({"pin_required":true})),
+                Ok(Some(PairingUpdate::TimedOut)) => {
+                    *slot = None;
+                    Ok(json!({"expired":true}))
+                }
+                Ok(Some(PairingUpdate::Rejected(rejection))) => {
+                    *slot = None;
+                    Ok(json!({"rejection":rejection}))
+                }
+                Ok(Some(PairingUpdate::Failed { stage, reason })) => {
+                    *slot = None;
+                    Ok(json!({"failure":{"stage":stage,"reason":reason}}))
+                }
                 Ok(Some(PairingUpdate::Paired(bytes))) => {
                     *slot = None;
                     Ok(json!({"record":hex::encode(bytes)}))
@@ -292,13 +342,14 @@ fn call(command: Command) -> Result<Value, ()> {
                     live_video,
                 } => {
                     let (bytes, mut result) = if let Some(video) = live_video {
-                        let (bytes, coordinates, controls) = host
+                        let frame = host
                             .executor
-                            .observe_live(display, video, &token, now() + 15_000)
+                            .observe_live_with_status(display, video, &token, now() + 15_000)
                             .map_err(|_| ())?;
-                        let mut result = serde_json::to_value(coordinates).map_err(|_| ())?;
-                        result["controls"] = controls;
-                        (bytes, result)
+                        let mut result = serde_json::to_value(frame.coordinates).map_err(|_| ())?;
+                        result["controls"] = frame.controls;
+                        result["ax_status"] = json!(frame.ax_status);
+                        (frame.bytes, result)
                     } else {
                         let screen = host
                             .executor
@@ -348,20 +399,13 @@ fn call(command: Command) -> Result<Value, ()> {
     }
 }
 
-/// # Safety
-/// `input` must be a valid, NUL-terminated UTF-8 string for this call's duration.
-/// Free the returned allocation exactly once with `praefectus_iphone_free`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn praefectus_iphone_call(input: *const c_char) -> *mut c_char {
+#[uniffi_macros::export]
+pub fn phone_call(input: Vec<u8>) -> Vec<u8> {
     let result = std::panic::catch_unwind(|| {
-        if input.is_null() {
+        if input.len() > 256 * 1024 {
             return Err(());
         }
-        let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
-        if bytes.len() > 256 * 1024 {
-            return Err(());
-        }
-        let command = serde_json::from_slice(bytes).map_err(|_| ())?;
+        let command = serde_json::from_slice(&input).map_err(|_| ())?;
         // Both tunnel setup and screen capture overflow the iOS dispatch worker's stack.
         std::thread::Builder::new()
             .stack_size(4 * 1024 * 1024)
@@ -376,21 +420,19 @@ pub unsafe extern "C" fn praefectus_iphone_call(input: *const c_char) -> *mut c_
             json!({"ok":false,"error":"iPhone operation unavailable; reconnect after transport failure"})
         }
     };
-    CString::new(envelope.to_string())
-        .expect("JSON contains no NUL bytes")
-        .into_raw()
+    envelope.to_string().into_bytes()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn praefectus_iphone_cancel() {
+#[uniffi_macros::export]
+pub fn phone_cancel() {
     if let Ok(token) = CANCELLATION.get_or_init(Mutex::default).lock() {
         token.cancel();
     }
 }
 
 /// Start a new host operation only after the previous operation has returned.
-#[unsafe(no_mangle)]
-pub extern "C" fn praefectus_iphone_begin() {
+#[uniffi_macros::export]
+pub fn phone_begin() {
     STAGE.store(0, Ordering::Relaxed);
     if let Ok(mut token) = CANCELLATION.get_or_init(Mutex::default).lock() {
         *token = CancellationToken::default();
@@ -398,29 +440,171 @@ pub extern "C" fn praefectus_iphone_begin() {
 }
 
 /// Progress only; polling must not wait on the host lock held during connect.
-#[unsafe(no_mangle)]
-pub extern "C" fn praefectus_iphone_stage() -> u8 {
+#[uniffi_macros::export]
+pub fn phone_stage() -> u8 {
     STAGE.load(Ordering::Relaxed)
-}
-
-/// # Safety
-/// `output` must be a live pointer returned by `praefectus_iphone_call`, or NULL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn praefectus_iphone_free(output: *mut c_char) {
-    if !output.is_null() {
-        drop(unsafe { CString::from_raw(output) });
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // Serialize tests that inspect or mutate process-global operation state.
+    static OPERATION_STATE: Mutex<()> = Mutex::new(());
+
+    fn pairing_fixture() -> String {
+        use praefectus::iphone_transport::{PeerIdentity, RpPairingFile};
+        let mut record = RpPairingFile::generate("config-test");
+        record.peer_identity = Some(PeerIdentity {
+            identifier: b"usb-pinned-device".to_vec(),
+            public_key: SigningKey::from_bytes(&[31; 32]).verifying_key(),
+        });
+        String::from_utf8(record.to_bytes()).unwrap()
+    }
+
+    fn replace_pairing_field(xml: &str, key: &str, value: &str) -> String {
+        let key_end =
+            xml.find(&format!("<key>{key}</key>")).unwrap() + format!("<key>{key}</key>").len();
+        let start = key_end + xml[key_end..].find('<').unwrap();
+        let end = start + xml[start..].find("</data>").unwrap() + "</data>".len();
+        format!("{}{value}{}", &xml[..start], &xml[end..])
+    }
+
+    fn validate_pairing(xml: &str) -> Value {
+        serde_json::from_slice(&phone_call(
+            json!({"command":"validate_pairing", "pairing_plist":xml})
+                .to_string()
+                .into_bytes(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn pairing_validation_accepts_fixture_without_host_or_device_effects() {
+        let _state = OPERATION_STATE.lock().unwrap();
+        // Holding every operation lock proves validation cannot enter any host/device path.
+        let host = HOST.lock().unwrap();
+        let pairing = PAIRING.lock().unwrap();
+        let image = IMAGE.lock().unwrap();
+        let token = CANCELLATION.get_or_init(Mutex::default).lock().unwrap();
+        let cancelled = token.is_cancelled();
+        let stage = phone_stage();
+        let response = validate_pairing(&pairing_fixture());
+        assert_eq!(response, json!({"ok":true,"data":{}}));
+        assert_eq!(validate_pairing("not a plist")["ok"], false);
+        assert!(host.is_none() && pairing.is_none() && image.is_none());
+        assert_eq!(token.is_cancelled(), cancelled);
+        assert_eq!(phone_stage(), stage);
+    }
+
+    #[test]
+    fn pairing_validation_rejects_malformed_weak_and_mismatched_keys() {
+        let fixture = pairing_fixture();
+        for (key, value) in [
+            ("peer_identifier", "<integer>1</integer>"),
+            ("peer_public_key", "<true/>"),
+            ("peer_public_key", "<data>AA==</data>"),
+            (
+                "peer_public_key",
+                "<data>AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</data>",
+            ),
+            (
+                "public_key",
+                "<data>AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</data>",
+            ),
+        ] {
+            assert_eq!(
+                validate_pairing(&replace_pairing_field(&fixture, key, value))["ok"],
+                false
+            );
+        }
+        assert_eq!(validate_pairing("not a plist")["ok"], false);
+        let record =
+            praefectus::iphone_transport::RpPairingFile::from_bytes(fixture.as_bytes()).unwrap();
+        let mut mismatched = record.clone();
+        mismatched.e_public_key = SigningKey::from_bytes(&[42; 32]).verifying_key();
+        let mut self_peer = record.clone();
+        self_peer.peer_identity.as_mut().unwrap().public_key = record.e_public_key;
+        let mut missing_peer = record;
+        missing_peer.peer_identity = None;
+        for invalid in [mismatched, self_peer, missing_peer] {
+            assert_eq!(
+                validate_pairing(&String::from_utf8(invalid.to_bytes()).unwrap())["ok"],
+                false
+            );
+        }
+    }
+
+    #[test]
+    fn pairing_validation_checks_exact_final_xml_size() {
+        let fixture = pairing_fixture();
+        let at_limit = format!("{}{}", fixture, " ".repeat(65536 - fixture.len()));
+        assert_eq!(validate_pairing(&at_limit)["ok"], true);
+        assert_eq!(validate_pairing(&(at_limit + " "))["ok"], false);
+    }
+
+    #[test]
+    fn stop_cancels_in_flight_work_without_reviving_it_on_restart() {
+        let _state = OPERATION_STATE.lock().unwrap();
+        phone_begin();
+        let token = CANCELLATION.get().unwrap().lock().unwrap().clone();
+        assert!(!token.is_cancelled());
+        phone_cancel();
+        assert!(token.is_cancelled());
+        phone_begin();
+        assert!(token.is_cancelled());
+        assert!(!CANCELLATION.get().unwrap().lock().unwrap().is_cancelled());
+        assert_eq!(phone_stage(), 0);
+    }
+
+    #[test]
+    fn local_pairing_commands_cannot_select_a_network_address() {
+        assert!(
+            serde_json::from_value::<Command>(json!({
+                "command":"start_local_pairing", "port":49152
+            }))
+            .is_ok()
+        );
+        for field in ["host", "address", "endpoint", "pairing_plist"] {
+            let mut command = json!({"command":"start_local_pairing", "port":49152});
+            command[field] = json!("192.0.2.1");
+            assert!(serde_json::from_value::<Command>(command).is_err());
+        }
+        assert!(
+            serde_json::from_value::<Command>(json!({
+                "command":"submit_local_pairing_pin", "identifier":"attempt", "pin":"012345"
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<Command>(json!({
+                "command":"submit_local_pairing_pin", "identifier":"attempt", "pin":123456
+            }))
+            .is_err()
+        );
+    }
+
     #[test]
     fn pairing_cancellation_only_applies_to_the_originating_attempt() {
+        let _state = OPERATION_STATE.lock().unwrap();
         let first = call(Command::StartPairing).unwrap();
         let identifier = first["identifier"].as_str().unwrap().to_owned();
         assert!(call(Command::StartPairing).is_err());
+        assert!(call(Command::StartLocalPairing { port: 49152 }).is_err());
+        assert!(
+            call(Command::SubmitLocalPairingPin {
+                identifier: "stale-attempt".into(),
+                pin: "123456".into(),
+            })
+            .is_err()
+        );
+        assert!(
+            call(Command::SubmitLocalPairingPin {
+                identifier: identifier.clone(),
+                pin: "123456".into(),
+            })
+            .is_err()
+        );
         call(Command::CancelPairing {
             identifier: identifier.clone(),
         })
@@ -539,12 +723,9 @@ mod tests {
         assert!(serde_json::from_value::<Command>(command.clone()).is_ok());
         command["public_key"] = json!("attacker");
         assert!(serde_json::from_value::<Command>(command).is_err());
-        let output = unsafe { praefectus_iphone_call(std::ptr::null()) };
-        let value: Value =
-            serde_json::from_slice(unsafe { CStr::from_ptr(output) }.to_bytes()).unwrap();
-        assert_eq!(value["ok"], false);
-        unsafe {
-            praefectus_iphone_free(output);
+        for input in [vec![], vec![0; 256 * 1024 + 1], b"{}\0".to_vec()] {
+            let value: Value = serde_json::from_slice(&phone_call(input)).unwrap();
+            assert_eq!(value["ok"], false);
         }
     }
 }

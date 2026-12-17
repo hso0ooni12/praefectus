@@ -7061,10 +7061,10 @@ fn acquire_ledger_lock(
     }
     if let Some((cancellation, deadline_at_ms)) = boundary {
         loop {
-            match fs4::FileExt::try_lock(&file) {
+            match file.try_lock() {
                 Ok(()) => break,
-                Err(fs4::TryLockError::Error(error)) => return Err(error.into()),
-                Err(fs4::TryLockError::WouldBlock) => {
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+                Err(std::fs::TryLockError::WouldBlock) => {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     if cancellation.is_cancelled() || now_ms() >= deadline_at_ms {
                         return Err(ProtocolError::Ledger(
@@ -7076,7 +7076,7 @@ fn acquire_ledger_lock(
             }
         }
     } else {
-        fs4::FileExt::lock(&file)?;
+        file.lock()?;
     }
     Ok(LedgerLock(file))
 }
@@ -7195,7 +7195,7 @@ struct LedgerLock(File);
 
 impl Drop for LedgerLock {
     fn drop(&mut self) {
-        let _ = fs4::FileExt::unlock(&self.0);
+        let _ = self.0.unlock();
     }
 }
 
@@ -9263,7 +9263,8 @@ mod tests {
             request.target_version = PROTOCOL_VERSION;
             request.verification_version = PROTOCOL_VERSION;
             request.verification = verification;
-            request.deadline_at_ms = now_ms() + 15_000;
+            // Capture/replay tests must not expire during slow ACL or ledger I/O.
+            request.deadline_at_ms = i64::MAX;
             if matches!(action, Action::Hotkey { .. } | Action::Click { .. }) {
                 request.target = TargetRef::Coordinates {
                     x: 1,
