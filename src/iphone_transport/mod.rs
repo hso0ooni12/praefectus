@@ -61,6 +61,24 @@ pub enum PairingRejection {
     Unsupported,
 }
 
+/// Operation names only; never includes device responses or pairing material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingStage {
+    Request,
+    Response,
+    ResponseEnvelope,
+    Consent,
+    ChallengeData,
+    ChallengeEncoding,
+    ChallengeTlv,
+    ChallengeState,
+    ChallengeKey,
+    Pin,
+    Authentication,
+    SaveRecord,
+}
+
 pub struct RemotePairingClient<R: RpPairingSocketProvider> {
     inner: R,
     sequence_number: usize,
@@ -77,6 +95,7 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
     paired_peer_device: Option<PeerDevice>,
     authenticated: bool,
     pairing_rejection: Option<PairingRejection>,
+    pairing_stage: PairingStage,
 }
 
 impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
@@ -96,7 +115,13 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             paired_peer_device: None,
             authenticated: false,
             pairing_rejection: None,
+            pairing_stage: PairingStage::Request,
         }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "visionos", test))]
+    pub(crate) fn pairing_stage(&self) -> PairingStage {
+        self.pairing_stage
     }
 
     #[cfg(any(target_os = "ios", target_os = "visionos", test))]
@@ -230,8 +255,10 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         self.paired_peer_device = None;
         self.pairing_rejection = None;
         let (salt, public_key, pin) = self.request_pair_consent(pin_callback, require_pin).await?;
+        self.pairing_stage = PairingStage::Authentication;
         let key = self.init_srp_context(&salt, &public_key, &pin).await?;
         let mut staged_record = pairing_file.clone();
+        self.pairing_stage = PairingStage::SaveRecord;
         let tlv = self
             .save_pair_record_on_peer(&mut staged_record, &key)
             .await?;
@@ -268,6 +295,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             },
         ]);
         let tlv = R::serialize_bytes(&tlv);
+        self.pairing_stage = PairingStage::Request;
         self.send_pairing_data(plist!({
             "data": tlv,
             "kind": "setupManualPairing",
@@ -276,7 +304,9 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         }))
         .await?;
 
+        self.pairing_stage = PairingStage::Response;
         let response = self.inner.recv_plain().await?;
+        self.pairing_stage = PairingStage::ResponseEnvelope;
         let response = match response
             .get_by("event")
             .and_then(|x| x.get_by("_0"))
@@ -299,9 +329,11 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             if !require_pin {
                 pin = Some("000000".to_string());
             }
+            self.pairing_stage = PairingStage::Consent;
             Some(self.receive_pairing_data().await?)
         } else {
             // On Apple TV, we can get the pin now
+            self.pairing_stage = PairingStage::ChallengeData;
             response
                 .get_by("pairingData")
                 .and_then(|x| x.get_by("_0"))
@@ -316,14 +348,17 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             }
         };
 
-        let tlv = tlv::deserialize_tlv8(&match R::deserialize_bytes(pairing_data) {
+        self.pairing_stage = PairingStage::ChallengeEncoding;
+        let bytes = match R::deserialize_bytes(pairing_data) {
             Some(t) => t,
             None => {
                 return Err(IdeviceError::UnexpectedResponse(
                     "failed to deserialize pairing data bytes in pair consent".into(),
                 ));
             }
-        })?;
+        };
+        self.pairing_stage = PairingStage::ChallengeTlv;
+        let tlv = tlv::deserialize_tlv8(&bytes)?;
         if tlv::contains_component(&tlv, tlv::PairingDataComponentType::ErrorResponse) {
             let code =
                 tlv::collect_component_data(&tlv, tlv::PairingDataComponentType::ErrorResponse);
@@ -352,6 +387,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             });
             return Err(RemotePairingError::PairingRejected(String::new()).into());
         }
+        self.pairing_stage = PairingStage::ChallengeState;
         verify::require_state(&tlv, 2)?;
 
         let mut salt = Vec::new();
@@ -370,11 +406,13 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             }
         }
 
+        self.pairing_stage = PairingStage::Pin;
         let pin = match pin {
             Some(p) => p,
             None => pin_callback().await,
         };
 
+        self.pairing_stage = PairingStage::ChallengeKey;
         if salt.is_empty() || public_key.is_empty() {
             warn!("Pairing data did not contain salt or public key");
             return Err(IdeviceError::UnexpectedResponse(

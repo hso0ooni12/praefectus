@@ -13,8 +13,23 @@ pub enum PairingUpdate {
     HandshakeAccepted,
     Code(String),
     PinRequired,
+    TimedOut,
     Rejected(crate::iphone_transport::PairingRejection),
+    Failed {
+        stage: crate::iphone_transport::PairingStage,
+        reason: PairingFailureReason,
+    },
     Paired(Vec<u8>),
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingFailureReason {
+    ConnectionClosed,
+    TimedOut,
+    Transport,
+    InvalidResponse,
+    Protocol,
 }
 
 /// Publish the identifier and TXT records over Bonjour only while this value is alive.
@@ -161,9 +176,31 @@ impl IphonePairing {
                         }
                     })
                     .await;
-                if result.is_err() {
+                if let Err(error) = result {
                     if let Some(rejection) = client.pairing_rejection() {
                         let _ = tx.send(PairingUpdate::Rejected(rejection));
+                    } else {
+                        use idevice::IdeviceError;
+                        use std::io::ErrorKind;
+                        let reason = match error {
+                            IdeviceError::Socket(error) => match error.kind() {
+                                ErrorKind::UnexpectedEof
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::ConnectionAborted
+                                | ErrorKind::BrokenPipe => PairingFailureReason::ConnectionClosed,
+                                ErrorKind::TimedOut => PairingFailureReason::TimedOut,
+                                _ => PairingFailureReason::Transport,
+                            },
+                            IdeviceError::Timeout => PairingFailureReason::TimedOut,
+                            IdeviceError::UnexpectedResponse(_)
+                            | IdeviceError::Plist(_)
+                            | IdeviceError::Json(_) => PairingFailureReason::InvalidResponse,
+                            _ => PairingFailureReason::Protocol,
+                        };
+                        let _ = tx.send(PairingUpdate::Failed {
+                            stage: client.pairing_stage(),
+                            reason,
+                        });
                     }
                     return None;
                 }
@@ -202,10 +239,10 @@ impl IphonePairing {
         Ok(())
     }
 
-    /// Returns `None` while waiting and an error on timeout, rejection or disconnect.
+    /// Returns `None` while waiting, a terminal update on timeout, or an error on disconnect.
     pub fn poll(&self) -> Result<Option<PairingUpdate>, ProtocolError> {
         if Instant::now() >= self.expires {
-            return Err(service_error());
+            return Ok(Some(PairingUpdate::TimedOut));
         }
         match self.updates.try_recv() {
             Ok(update) => {
@@ -384,7 +421,7 @@ mod tests {
         wait_for_pin(&attempt);
         attempt.expires = Instant::now();
         assert!(attempt.submit_pin("123456".into()).is_err());
-        assert!(attempt.poll().is_err());
+        assert!(matches!(attempt.poll(), Ok(Some(PairingUpdate::TimedOut))));
         drop(attempt);
         assert!(!server.join().unwrap());
         assert!(IphonePairing::start_local(0).is_err());
@@ -457,6 +494,104 @@ mod tests {
                         Some(PairingUpdate::PinRequired | PairingUpdate::Paired(_)) => {
                             panic!("rejection must not request a PIN or return credentials")
                         }
+                        _ => assert!(Instant::now() < until),
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn local_pairing_reports_transport_and_format_failures_without_peer_payloads() {
+        use crate::iphone_transport::{RpPairingSocket, RpPairingSocketProvider};
+        use plist_macro::plist;
+        use serde_json::json;
+
+        let data = |value: &str| plist!({"event":{"_0":{"pairingData":{"_0":{"data":value}}}}});
+        for (response, stage, reason) in [
+            (None, "response", "connection_closed"),
+            (
+                Some(plist!({"private":"must not escape"})),
+                "response_envelope",
+                "invalid_response",
+            ),
+            (
+                Some(plist!({"event":{"_0":{"private":"must not escape"}}})),
+                "challenge_data",
+                "invalid_response",
+            ),
+            (
+                Some(data("invalid base64: must not escape")),
+                "challenge_encoding",
+                "invalid_response",
+            ),
+            (Some(data("Bg==")), "challenge_tlv", "invalid_response"),
+            (Some(data("YwEA")), "challenge_tlv", "invalid_response"),
+            (Some(data("BgEB")), "challenge_state", "invalid_response"),
+        ] {
+            for after_consent in [false, true] {
+                let response = response.clone();
+                let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let address = listener.local_addr().unwrap();
+                let server = std::thread::spawn(move || {
+                    tokio::runtime::Runtime::new().unwrap().block_on(async {
+                        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let mut peer = RpPairingSocket::new_device(stream);
+                        peer.recv_plain().await.unwrap();
+                        peer.send_plain(plist!({"response":{"_1":{"handshake":{"_0":{}}}}}), 0)
+                            .await
+                            .unwrap();
+                        peer.recv_plain().await.unwrap();
+                        if after_consent {
+                            peer.send_plain(plist!({"event":{"_0":{"awaitingUserConsent":{}}}}), 1)
+                                .await
+                                .unwrap();
+                        }
+                        if let Some(response) = response {
+                            peer.send_plain(response, 2).await.unwrap();
+                        }
+                    });
+                });
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let attempt = IphonePairing::local_attempt(runtime, address.port(), async move {
+                    tokio::net::TcpStream::connect(address).await
+                });
+                let until = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match attempt
+                        .poll()
+                        .expect("a failed attempt must deliver a safe terminal status")
+                    {
+                        Some(PairingUpdate::Failed {
+                            stage: actual,
+                            reason: actual_reason,
+                        }) => {
+                            let expected_stage = if after_consent
+                                && matches!(
+                                    stage,
+                                    "response" | "response_envelope" | "challenge_data"
+                                ) {
+                                "consent"
+                            } else {
+                                stage
+                            };
+                            assert_eq!(
+                                json!({"stage":actual,"reason":actual_reason}),
+                                json!({"stage":expected_stage,"reason":reason})
+                            );
+                            break;
+                        }
+                        Some(
+                            PairingUpdate::PinRequired
+                            | PairingUpdate::Paired(_)
+                            | PairingUpdate::Rejected(_),
+                        ) => panic!(
+                            "a format or transport failure is not consent or an explicit rejection"
+                        ),
                         _ => assert!(Instant::now() < until),
                     }
                     std::thread::sleep(Duration::from_millis(5));
