@@ -269,6 +269,7 @@ struct Device {
     input: Option<IndigoInput>,
     held_touch: Option<HidContact>,
     held_keyboard: Option<HidKeyboard>,
+    creating_keyboard: Option<JoinHandle<Result<HidKeyboard, ProtocolError>>>,
     broken: bool,
     _pairing: RemotePairingClient<RpPairingSocket<tokio::net::TcpStream>>,
 }
@@ -295,7 +296,7 @@ impl Device {
 }
 
 struct Inner {
-    runtime: Runtime,
+    runtime: Arc<Runtime>,
     device: Mutex<Device>,
     session: IphoneSession,
 }
@@ -511,6 +512,7 @@ impl IphoneExecutor {
                     input: None,
                     held_touch: None,
                     held_keyboard: None,
+                    creating_keyboard: None,
                     broken: false,
                     _pairing: pairing,
                 })
@@ -533,7 +535,7 @@ impl IphoneExecutor {
             native_input,
         };
         Ok(Self(Arc::new(Inner {
-            runtime,
+            runtime: Arc::new(runtime),
             device: Mutex::new(device),
             session,
         })))
@@ -563,13 +565,15 @@ impl IphoneExecutor {
         if device.broken {
             return Err(service_error());
         }
-        let result = self.0.runtime.block_on(async {
+        let (result, keyboard_cleanup) = self.0.runtime.block_on(async {
             let result = bounded(cancellation, deadline, operation(&mut device)).await;
             // The operation may have been dropped mid-contact or mid-chord.
             HidContact::finish(&mut device.held_touch).await;
+            let keyboard_cleanup =
+                HidKeyboard::finish_creation(&mut device.creating_keyboard).await;
             HidKeyboard::finish(&mut device.held_keyboard).await;
             IndigoInput::finish(&mut device.input, result.is_ok()).await;
-            result
+            (result, keyboard_cleanup)
         });
         if matches!(
             result,
@@ -579,7 +583,17 @@ impl IphoneExecutor {
         ) {
             device.broken = true;
             device.media = None;
-            let _ = self.0.runtime.block_on(device.adapter.close());
+            let mut adapter = device.adapter.clone();
+            let owner = self.0.clone();
+            let _ = self.0.runtime.block_on(close_after_keyboard_cleanup(
+                self.0.runtime.clone(),
+                keyboard_cleanup,
+                async move {
+                    // Keep the authenticated pairing connection alive with its tunnel.
+                    let _owner = owner;
+                    let _ = adapter.close().await;
+                },
+            ));
         }
         result
     }
@@ -1843,6 +1857,48 @@ struct HidKeyboard {
 }
 
 impl HidKeyboard {
+    async fn create(
+        mut client: UniversalHidServiceClient<Wire>,
+        pending: &mut Option<JoinHandle<Result<Self, ProtocolError>>>,
+        held: &mut Option<Self>,
+    ) -> Result<(), ProtocolError> {
+        // The constructor owns a remote service before it returns a handle.
+        // Keep its task outside the cancellable operation; it never sends keys.
+        let creation = pending.insert(tokio::spawn(async move {
+            let service = tokio::time::timeout(IO_TIMEOUT, client.create_main_keyboard())
+                .await
+                .map_err(|_| service_error())?
+                .map_err(|_| service_error())?;
+            Ok(Self { client, service })
+        }));
+        let result = creation.await;
+        // No suspension between consuming the task result and storing ownership.
+        *pending = None;
+        *held = Some(result.map_err(|_| service_error())??);
+        Ok(())
+    }
+
+    async fn finish_creation(
+        pending: &mut Option<JoinHandle<Result<Self, ProtocolError>>>,
+    ) -> Option<JoinHandle<()>> {
+        if let Some(creation) = pending.take() {
+            let mut cleanup = tokio::spawn(async move {
+                if let Ok(Ok(keyboard)) = creation.await {
+                    Self::finish(&mut Some(keyboard)).await;
+                }
+            });
+            // Return late cleanup ownership so transport shutdown can follow it.
+            // Runtime shutdown, missing identity, or failed I/O can prevent cleanup.
+            if tokio::time::timeout(Duration::from_millis(500), &mut cleanup)
+                .await
+                .is_err()
+            {
+                return Some(cleanup);
+            }
+        }
+        None
+    }
+
     async fn finish(slot: &mut Option<Self>) {
         if let Some(mut keyboard) = slot.take() {
             let _ = tokio::time::timeout(Duration::from_millis(500), keyboard.release()).await;
@@ -1858,23 +1914,49 @@ impl HidKeyboard {
     }
 }
 
+async fn close_after_keyboard_cleanup(
+    runtime: Arc<Runtime>,
+    cleanup: Option<JoinHandle<()>>,
+    close: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
+    if let Some(cleanup) = cleanup {
+        // Retain the runtime and adapter through ordinary executor destruction.
+        // Creation is bounded by IO_TIMEOUT and removal by 500 ms. The final
+        // runtime owner must drop outside Tokio, after block_on has returned.
+        std::thread::Builder::new()
+            .name("iphone-keyboard-cleanup".into())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    let _ = cleanup.await;
+                    close.await;
+                });
+            })
+            .map(Some)
+    } else {
+        close.await;
+        Ok(None)
+    }
+}
+
 async fn keyboard(
     device: &mut Device,
     usages: &[u16],
     cancellation: &CancellationToken,
     deadline: i64,
 ) -> Result<(), ProtocolError> {
-    let mut client: UniversalHidServiceClient<Wire> = device
+    let client: UniversalHidServiceClient<Wire> = device
         .rsd
         .connect(&mut device.adapter)
         .await
         .map_err(|_| service_error())?;
     check_protocol_boundary(cancellation, deadline)?;
-    let service = client
-        .create_main_keyboard()
-        .await
-        .map_err(|_| service_error())?;
-    let keyboard = device.held_keyboard.insert(HidKeyboard { client, service });
+    HidKeyboard::create(
+        client,
+        &mut device.creating_keyboard,
+        &mut device.held_keyboard,
+    )
+    .await?;
+    let keyboard = device.held_keyboard.as_mut().ok_or_else(service_error)?;
     check_protocol_boundary(cancellation, deadline)?;
     let usages = usages
         .iter()
@@ -1959,7 +2041,17 @@ mod tests {
         (IndigoInput::new(IndigoHidClient::new(xpc)), rx)
     }
 
-    async fn keyboard_peer(mut peer: tokio::io::DuplexStream) -> Vec<String> {
+    async fn keyboard_peer(peer: tokio::io::DuplexStream) -> Vec<String> {
+        keyboard_peer_paused(peer, None).await
+    }
+
+    async fn keyboard_peer_paused(
+        mut peer: tokio::io::DuplexStream,
+        mut confirmation: Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<bool>,
+        )>,
+    ) -> Vec<String> {
         use idevice::xpc::{XPCMessage, XPCObject};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut magic = [0; 24];
@@ -1991,9 +2083,19 @@ mod tests {
                     surface = Some(created);
                     Some(idevice::xpc!({ "serviceID": id }))
                 }
-                "connectedServices" => Some(idevice::xpc!({
-                    "connectedServices": XPCObject::Array(surface.iter().cloned().collect())
-                })),
+                "connectedServices" => {
+                    // This request proves creation was acknowledged, but the
+                    // dependency cannot return its handle until we reply.
+                    if let Some((entered, resume)) = confirmation.take() {
+                        entered.send(()).unwrap();
+                        if !resume.await.unwrap_or(true) {
+                            surface = None;
+                        }
+                    }
+                    Some(idevice::xpc!({
+                        "connectedServices": XPCObject::Array(surface.iter().cloned().collect())
+                    }))
+                }
                 "removeService" => {
                     surface = None;
                     None
@@ -2008,11 +2110,211 @@ mod tests {
                     .unwrap();
                 let mut header = vec![0, 0, 0, 0, 0, 0, 0, 0, 3];
                 header[..3].copy_from_slice(&u32::to_be_bytes(bytes.len() as u32)[1..]);
-                peer.write_all(&header).await.unwrap();
-                peer.write_all(&bytes).await.unwrap();
+                if peer.write_all(&header).await.is_err() || peer.write_all(&bytes).await.is_err() {
+                    break;
+                }
             }
         }
         events
+    }
+
+    #[test]
+    fn keyboard_creation_cleanup_survives_stop_before_handle_return() {
+        let runtime = Arc::new(Runtime::new().unwrap());
+        runtime.block_on(async {
+            for mode in ["cancel", "deadline", "late", "late_deadline", "late_error", "ready", "confirmation_error"] {
+                let (tx, peer) = tokio::io::duplex(65536);
+                let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                let (resume, resume_rx) = tokio::sync::oneshot::channel();
+                let mock = tokio::spawn(keyboard_peer_paused(
+                    peer,
+                    Some((entered_tx, resume_rx)),
+                ));
+                let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+                    .await
+                    .unwrap();
+                let mut pending = None;
+                let mut held = None;
+                let token = CancellationToken::default();
+                let expired = matches!(mode, "deadline" | "late_deadline");
+                let confirm = !matches!(mode, "confirmation_error" | "late_error");
+                let deadline = if expired { now_ms() + 200 } else { i64::MAX };
+                {
+                    let operation = bounded(&token, deadline, async {
+                        HidKeyboard::create(
+                            UniversalHidServiceClient::new(xpc),
+                            &mut pending,
+                            &mut held,
+                        ).await?;
+                        check_protocol_boundary(&token, deadline)?;
+                        let keyboard = held.as_mut().unwrap();
+                        keyboard.client.set_main_keyboard_usages(
+                            &mut keyboard.service,
+                            [KeyboardUsage::new(0x19).unwrap()],
+                        ).await.map_err(|_| service_error())
+                    });
+                    tokio::pin!(operation);
+                    tokio::select! {
+                        result = &mut operation => panic!("creation returned before confirmation: {result:?}"),
+                        result = entered => result.unwrap(),
+                    }
+                    if !expired {
+                        token.cancel();
+                    }
+                    let result = operation.await;
+                    if expired {
+                        assert!(matches!(result, Err(ProtocolError::ObservationExpired)));
+                    } else {
+                        assert!(matches!(result, Err(ProtocolError::ObservationCancelled)));
+                    }
+                }
+                assert!(held.is_none());
+                if matches!(mode, "late" | "late_deadline" | "late_error") {
+                    // Do not unblock creation until the bounded foreground
+                    // cleanup has returned. The cleanup owner must outlive it.
+                    let cleanup = tokio::time::timeout(Duration::from_secs(2), HidKeyboard::finish_creation(&mut pending))
+                        .await.unwrap();
+                    let completion = cleanup.as_ref().unwrap().abort_handle();
+                    let (closed, mut close_seen) = tokio::sync::oneshot::channel();
+                    // Exercise the same teardown ordering as run(). This
+                    // callback stands for adapter.close(), which kills the wire.
+                    let _ = tokio::time::timeout(Duration::from_secs(1), close_after_keyboard_cleanup(
+                        runtime.clone(),
+                        cleanup,
+                        async move {
+                            assert!(completion.is_finished(), "transport closed before cleanup finished");
+                            closed.send(()).unwrap();
+                        },
+                    )).await.unwrap().unwrap();
+                    assert!(matches!(close_seen.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
+                        "adapter closed before late confirmation and keyboard removal");
+                    resume.send(confirm).unwrap();
+                    tokio::time::timeout(Duration::from_secs(2), close_seen).await.unwrap().unwrap();
+                } else {
+                    resume.send(confirm).unwrap();
+                    if mode == "ready" {
+                        tokio::time::timeout(Duration::from_secs(2), async {
+                            while !pending.as_ref().unwrap().is_finished() {
+                                tokio::task::yield_now().await;
+                            }
+                        }).await.unwrap();
+                    }
+                    let _ = HidKeyboard::finish_creation(&mut pending).await;
+                }
+                HidKeyboard::finish(&mut held).await;
+                let events = tokio::time::timeout(Duration::from_secs(2), mock)
+                    .await.unwrap().unwrap();
+                let expected = if !confirm {
+                    vec!["createService", "connectedServices", "removeService"]
+                } else {
+                    vec!["createService", "connectedServices", "resetGestureState", "removeService", "connectedServices"]
+                };
+                assert_eq!(events, expected, "mode: {mode}");
+                assert!(pending.is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn keyboard_cleanup_survives_disconnecting_runtime_owner() {
+        let runtime = Arc::new(Runtime::new().unwrap());
+        let weak = Arc::downgrade(&runtime);
+        let (closed, close_seen) = std::sync::mpsc::channel();
+        let (resume, worker) = runtime.block_on(async {
+            let (tx, peer) = tokio::io::duplex(65536);
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (resume, resume_rx) = tokio::sync::oneshot::channel();
+            let mock = tokio::spawn(keyboard_peer_paused(peer, Some((entered_tx, resume_rx))));
+            let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire).await.unwrap();
+            let mut pending = None;
+            let mut held = None;
+            let token = CancellationToken::default();
+            {
+                let operation = bounded(&token, i64::MAX, HidKeyboard::create(
+                    UniversalHidServiceClient::new(xpc), &mut pending, &mut held,
+                ));
+                tokio::pin!(operation);
+                tokio::select! {
+                    result = &mut operation => panic!("creation returned before confirmation: {result:?}"),
+                    result = entered => result.unwrap(),
+                }
+                token.cancel();
+                assert!(matches!(operation.await, Err(ProtocolError::ObservationCancelled)));
+            }
+            let cleanup = HidKeyboard::finish_creation(&mut pending).await;
+            assert!(cleanup.is_some());
+            let worker = close_after_keyboard_cleanup(runtime.clone(), cleanup, async move {
+                let events = mock.await.unwrap();
+                closed.send(events).unwrap();
+            }).await.unwrap().unwrap();
+            assert!(matches!(close_seen.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+            (resume, worker)
+        });
+        // Disconnect/reconnect drops the caller's last executor/runtime owner.
+        drop(runtime);
+        assert!(
+            weak.upgrade().is_some(),
+            "disconnect destroyed runtime before late keyboard cleanup"
+        );
+        resume.send(true).unwrap();
+        let events = close_seen.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            events,
+            [
+                "createService",
+                "connectedServices",
+                "resetGestureState",
+                "removeService",
+                "connectedServices"
+            ]
+        );
+        worker.join().unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "cleanup retained the runtime after completion"
+        );
+    }
+
+    #[test]
+    fn keyboard_creation_transfers_ownership_or_clears_failed_task() {
+        Runtime::new().unwrap().block_on(async {
+            for confirm in [true, false] {
+                let (tx, peer) = tokio::io::duplex(65536);
+                let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                let (resume, resume_rx) = tokio::sync::oneshot::channel();
+                let mock = tokio::spawn(keyboard_peer_paused(peer, Some((entered_tx, resume_rx))));
+                resume.send(confirm).unwrap();
+                let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(tx) as Wire)
+                    .await
+                    .unwrap();
+                let mut pending = None;
+                let mut held = None;
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    HidKeyboard::create(
+                        UniversalHidServiceClient::new(xpc),
+                        &mut pending,
+                        &mut held,
+                    ),
+                )
+                .await
+                .unwrap();
+                entered.await.unwrap();
+                assert_eq!(result.is_ok(), confirm);
+                assert_eq!(held.is_some(), confirm);
+                assert!(pending.is_none());
+                // A failed task must not be polled a second time by teardown.
+                let _ = HidKeyboard::finish_creation(&mut pending).await;
+                HidKeyboard::finish(&mut held).await;
+                let events = tokio::time::timeout(Duration::from_secs(2), mock)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(events.iter().filter(|op| *op == "createService").count(), 1);
+                assert_eq!(events.iter().filter(|op| *op == "removeService").count(), 1);
+                assert!(!events.iter().any(|op| op == "send"));
+            }
+        });
     }
 
     #[test]
