@@ -86,7 +86,7 @@
       </span>
     </a>
     <small>(they gave me free credit let me larp)</small>
-    <button class="motion" type="button" aria-pressed="false">Pause logos</button>
+    <button class="motion" type="button">Pause logos</button>
   </section>
 </main>
 <footer>
@@ -100,7 +100,6 @@
   const motion = document.querySelector('.motion');
   motion.onclick = () => {
     const paused = document.querySelector('.credit').classList.toggle('paused');
-    motion.setAttribute('aria-pressed', String(paused));
     motion.textContent = paused ? 'Resume logos' : 'Pause logos';
   };
   let reset;
