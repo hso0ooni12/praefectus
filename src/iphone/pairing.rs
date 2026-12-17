@@ -13,6 +13,7 @@ pub enum PairingUpdate {
     HandshakeAccepted,
     Code(String),
     PinRequired,
+    Rejected(crate::iphone_transport::PairingRejection),
     Paired(Vec<u8>),
 }
 
@@ -148,7 +149,7 @@ impl IphonePairing {
                     RemotePairingClient::new(RpPairingSocket::new(stream), "Praefectus");
                 client.handshake(false).await.ok()?;
                 tx.send(PairingUpdate::HandshakeAccepted).ok()?;
-                client
+                let result = client
                     .pair_local(&mut record, || {
                         let receiver = receiver.lock().ok().and_then(|mut slot| slot.take());
                         let _ = tx.send(PairingUpdate::PinRequired);
@@ -159,8 +160,13 @@ impl IphonePairing {
                             }
                         }
                     })
-                    .await
-                    .ok()?;
+                    .await;
+                if result.is_err() {
+                    if let Some(rejection) = client.pairing_rejection() {
+                        let _ = tx.send(PairingUpdate::Rejected(rejection));
+                    }
+                    return None;
+                }
                 record.peer_identity.as_ref()?;
                 tx.send(PairingUpdate::Paired(record.to_bytes())).ok()
             };
@@ -382,6 +388,82 @@ mod tests {
         drop(attempt);
         assert!(!server.join().unwrap());
         assert!(IphonePairing::start_local(0).is_err());
+    }
+
+    #[test]
+    fn local_pairing_reports_rejection_without_requesting_a_pin_or_saving_a_peer() {
+        use crate::iphone_transport::{RpPairingSocket, RpPairingSocketProvider};
+        use plist_macro::plist;
+        use serde_json::json;
+
+        for after_consent in [false, true] {
+            for (code, reason) in [
+                (None, "rejected"),
+                (Some(2), "authentication"),
+                (Some(3), "backoff"),
+                (Some(4), "unknown_peer"),
+                (Some(5), "max_peers"),
+                (Some(6), "max_tries"),
+                (Some(7), "permission"),
+                (Some(8), "ownership"),
+                (Some(9), "access"),
+                (Some(10), "unsupported"),
+                (Some(255), "rejected"),
+            ] {
+                let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let address = listener.local_addr().unwrap();
+                let server = std::thread::spawn(move || {
+                    tokio::runtime::Runtime::new().unwrap().block_on(async {
+                        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let mut peer = RpPairingSocket::new_device(stream);
+                        peer.recv_plain().await.unwrap();
+                        peer.send_plain(plist!({"response":{"_1":{"handshake":{"_0":{}}}}}), 0).await.unwrap();
+                        peer.recv_plain().await.unwrap();
+                        if after_consent {
+                            peer.send_plain(plist!({"event":{"_0":{"awaitingUserConsent":{}}}}), 1).await.unwrap();
+                        }
+                        let response = if let Some(code) = code {
+                            // State 2 with ERROR and a little-endian 8316-second retry delay.
+                            let bytes = [7, 1, code, 8, 2, 0x7c, 0x20, 6, 1, 2];
+                            plist!({"event":{"_0":{"pairingData":{"_0":{
+                                "data":RpPairingSocket::<tokio::net::TcpStream>::serialize_bytes(&bytes)
+                            }}}}})
+                        } else {
+                            plist!({"event":{"_0":{"pairingRejectedWithError":{
+                                "description":"synthetic detail must not cross the status boundary"
+                            }}}})
+                        };
+                        peer.send_plain(response, 2).await.unwrap();
+                    });
+                });
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let attempt = IphonePairing::local_attempt(runtime, address.port(), async move {
+                    tokio::net::TcpStream::connect(address).await
+                });
+                let until = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match attempt.poll().unwrap() {
+                        Some(PairingUpdate::Rejected(rejection)) => {
+                            let expected = if code == Some(3) {
+                                json!({"reason":reason,"retry_after_seconds":8316})
+                            } else {
+                                json!({"reason":reason})
+                            };
+                            assert_eq!(serde_json::to_value(rejection).unwrap(), expected);
+                            break;
+                        }
+                        Some(PairingUpdate::PinRequired | PairingUpdate::Paired(_)) => {
+                            panic!("rejection must not request a PIN or return credentials")
+                        }
+                        _ => assert!(Instant::now() < until),
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                server.join().unwrap();
+            }
+        }
     }
 
     #[test]

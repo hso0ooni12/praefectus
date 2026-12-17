@@ -250,6 +250,10 @@ fn call(command: Command) -> Result<Value, ()> {
                 Ok(Some(PairingUpdate::HandshakeAccepted)) => Ok(json!({"handshake":true})),
                 Ok(Some(PairingUpdate::Code(pin))) => Ok(json!({"pin":pin})),
                 Ok(Some(PairingUpdate::PinRequired)) => Ok(json!({"pin_required":true})),
+                Ok(Some(PairingUpdate::Rejected(rejection))) => {
+                    *slot = None;
+                    Ok(json!({"rejection":rejection}))
+                }
                 Ok(Some(PairingUpdate::Paired(bytes))) => {
                     *slot = None;
                     Ok(json!({"record":hex::encode(bytes)}))

@@ -45,6 +45,22 @@ fn validate_pin(pin: &str) -> Result<&[u8], IdeviceError> {
     Ok(pin.as_bytes())
 }
 
+/// Fixed, nonsensitive categories reported by the peer during pair setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum PairingRejection {
+    Rejected,
+    Authentication,
+    Backoff { retry_after_seconds: Option<u64> },
+    UnknownPeer,
+    MaxPeers,
+    MaxTries,
+    Permission,
+    Ownership,
+    Access,
+    Unsupported,
+}
+
 pub struct RemotePairingClient<R: RpPairingSocketProvider> {
     inner: R,
     sequence_number: usize,
@@ -60,6 +76,7 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
 
     paired_peer_device: Option<PeerDevice>,
     authenticated: bool,
+    pairing_rejection: Option<PairingRejection>,
 }
 
 impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
@@ -78,7 +95,13 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             server_cipher,
             paired_peer_device: None,
             authenticated: false,
+            pairing_rejection: None,
         }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "visionos", test))]
+    pub(crate) fn pairing_rejection(&self) -> Option<PairingRejection> {
+        self.pairing_rejection
     }
 
     fn derive_main_ciphers(key: &[u8]) -> (ChaCha20Poly1305, ChaCha20Poly1305) {
@@ -205,6 +228,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         self.authenticated = false;
         self.encryption_key.clear();
         self.paired_peer_device = None;
+        self.pairing_rejection = None;
         let (salt, public_key, pin) = self.request_pair_consent(pin_callback, require_pin).await?;
         let key = self.init_srp_context(&salt, &public_key, &pin).await?;
         let mut staged_record = pairing_file.clone();
@@ -269,6 +293,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         let mut pin = None;
 
         let pairing_data = match if response.contains_key("pairingRejectedWithError") {
+            self.pairing_rejection = Some(PairingRejection::Rejected);
             return Err(RemotePairingError::PairingRejected(String::new()).into());
         } else if response.get("awaitingUserConsent").is_some() {
             if !require_pin {
@@ -299,6 +324,34 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                 ));
             }
         })?;
+        if tlv::contains_component(&tlv, tlv::PairingDataComponentType::ErrorResponse) {
+            let code =
+                tlv::collect_component_data(&tlv, tlv::PairingDataComponentType::ErrorResponse);
+            let delay =
+                tlv::collect_component_data(&tlv, tlv::PairingDataComponentType::RetryDelay);
+            let retry_after_seconds = if (1..=8).contains(&delay.len()) {
+                let mut bytes = [0; 8];
+                bytes[..delay.len()].copy_from_slice(&delay);
+                Some(u64::from_le_bytes(bytes))
+            } else {
+                None
+            };
+            self.pairing_rejection = Some(match code.as_slice() {
+                [2] => PairingRejection::Authentication,
+                [3] => PairingRejection::Backoff {
+                    retry_after_seconds,
+                },
+                [4] => PairingRejection::UnknownPeer,
+                [5] => PairingRejection::MaxPeers,
+                [6] => PairingRejection::MaxTries,
+                [7] => PairingRejection::Permission,
+                [8] => PairingRejection::Ownership,
+                [9] => PairingRejection::Access,
+                [10] => PairingRejection::Unsupported,
+                _ => PairingRejection::Rejected,
+            });
+            return Err(RemotePairingError::PairingRejected(String::new()).into());
+        }
         verify::require_state(&tlv, 2)?;
 
         let mut salt = Vec::new();
@@ -310,12 +363,6 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                 }
                 tlv::PairingDataComponentType::PublicKey => {
                     public_key.extend(t.data);
-                }
-                tlv::PairingDataComponentType::ErrorResponse => {
-                    warn!("Pairing data contained error response");
-                    return Err(IdeviceError::UnexpectedResponse(
-                        "pairing data contained error response during pair consent".into(),
-                    ));
                 }
                 _ => {
                     continue;
@@ -739,6 +786,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         {
             Ok(data.to_owned())
         } else if response.get_by("pairingRejectedWithError").is_some() {
+            self.pairing_rejection = Some(PairingRejection::Rejected);
             Err(RemotePairingError::PairingRejected(String::new()).into())
         } else {
             Err(IdeviceError::UnexpectedResponse(
