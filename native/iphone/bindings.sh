@@ -4,6 +4,8 @@ target=$1 manifest=$2 package=$3 module=$4
 case "$target" in
     aarch64-apple-ios-sim) sdk=iphonesimulator; triple=arm64-apple-ios18.0-simulator ;;
     aarch64-apple-ios) sdk=iphoneos; triple=arm64-apple-ios18.0 ;;
+    aarch64-apple-visionos-sim) sdk=xrsimulator; triple=arm64-apple-xros${XROS_DEPLOYMENT_TARGET:-1.0}-simulator ;;
+    aarch64-apple-visionos) sdk=xros; triple=arm64-apple-xros${XROS_DEPLOYMENT_TARGET:-1.0} ;;
     aarch64-apple-darwin) sdk=macosx; triple=arm64-apple-macos14.0 ;;
     *) exit 2 ;;
 esac

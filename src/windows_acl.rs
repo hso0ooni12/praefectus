@@ -210,7 +210,7 @@ pub(crate) fn initialization_lock() -> io::Result<InitializationGuard> {
         .write(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_WRITE_THROUGH.0);
     let file = options.open(local.join(".praefectus-initialization.lock"))?;
-    fs4::FileExt::lock(&file)?;
+    file.lock()?;
     restrict_file(&file)?;
     Ok(InitializationGuard {
         _path: path,

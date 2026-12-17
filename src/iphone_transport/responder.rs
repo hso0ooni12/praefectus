@@ -414,7 +414,7 @@ mod tests {
         );
         let pin = std::cell::Cell::new(Some(rx));
         let (salt, b, pin) = client
-            .request_pair_consent(|| async { pin.take().unwrap().await.unwrap() })
+            .request_pair_consent(|| async { pin.take().unwrap().await.unwrap() }, false)
             .await
             .unwrap();
         assert!(pin.len() == 6 && pin != "000000" && pin.bytes().all(|b| b.is_ascii_digit()));

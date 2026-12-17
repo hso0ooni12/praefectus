@@ -49,10 +49,10 @@ fn fresh(frame: Instant, changed: Instant, now: Instant) -> bool {
     frame > changed && now.duration_since(frame) < Duration::from_millis(200)
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "visionos"))]
 pub(super) use apple::Frames;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "visionos"))]
 mod apple {
     use super::*;
     use idevice::core_device::{build_frame_ack, build_keyframe_request, build_rctl, is_rtcp};

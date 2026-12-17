@@ -47,6 +47,13 @@ enum Command {
         ticket: String,
     },
     StartPairing,
+    StartLocalPairing {
+        port: u16,
+    },
+    SubmitLocalPairingPin {
+        identifier: String,
+        pin: String,
+    },
     PollPairing {
         identifier: String,
     },
@@ -202,6 +209,25 @@ fn call(command: Command) -> Result<Value, ()> {
             *slot = Some(pairing);
             Ok(data)
         }
+        Command::StartLocalPairing { port } => {
+            let mut slot = PAIRING.lock().map_err(|_| ())?;
+            if host.is_some() || slot.is_some() || IMAGE.lock().map_err(|_| ())?.is_some() {
+                return Err(());
+            }
+            let pairing = IphonePairing::start_local(port).map_err(|_| ())?;
+            let data = json!({"identifier":pairing.identifier,"port":pairing.port});
+            *slot = Some(pairing);
+            Ok(data)
+        }
+        Command::SubmitLocalPairingPin { identifier, pin } => {
+            let mut slot = PAIRING.lock().map_err(|_| ())?;
+            slot.as_mut()
+                .filter(|attempt| attempt.identifier == identifier)
+                .ok_or(())?
+                .submit_pin(pin)
+                .map_err(|_| ())?;
+            Ok(json!({}))
+        }
         Command::CancelPairing { identifier } => {
             let mut slot = PAIRING.lock().map_err(|_| ())?;
             if slot
@@ -223,6 +249,7 @@ fn call(command: Command) -> Result<Value, ()> {
                 Ok(Some(PairingUpdate::Connected)) => Ok(json!({"connected":true})),
                 Ok(Some(PairingUpdate::HandshakeAccepted)) => Ok(json!({"handshake":true})),
                 Ok(Some(PairingUpdate::Code(pin))) => Ok(json!({"pin":pin})),
+                Ok(Some(PairingUpdate::PinRequired)) => Ok(json!({"pin_required":true})),
                 Ok(Some(PairingUpdate::Paired(bytes))) => {
                     *slot = None;
                     Ok(json!({"record":hex::encode(bytes)}))
@@ -519,11 +546,53 @@ mod tests {
     }
 
     #[test]
+    fn local_pairing_commands_cannot_select_a_network_address() {
+        assert!(
+            serde_json::from_value::<Command>(json!({
+                "command":"start_local_pairing", "port":49152
+            }))
+            .is_ok()
+        );
+        for field in ["host", "address", "endpoint", "pairing_plist"] {
+            let mut command = json!({"command":"start_local_pairing", "port":49152});
+            command[field] = json!("192.0.2.1");
+            assert!(serde_json::from_value::<Command>(command).is_err());
+        }
+        assert!(
+            serde_json::from_value::<Command>(json!({
+                "command":"submit_local_pairing_pin", "identifier":"attempt", "pin":"012345"
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<Command>(json!({
+                "command":"submit_local_pairing_pin", "identifier":"attempt", "pin":123456
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn pairing_cancellation_only_applies_to_the_originating_attempt() {
         let _state = OPERATION_STATE.lock().unwrap();
         let first = call(Command::StartPairing).unwrap();
         let identifier = first["identifier"].as_str().unwrap().to_owned();
         assert!(call(Command::StartPairing).is_err());
+        assert!(call(Command::StartLocalPairing { port: 49152 }).is_err());
+        assert!(
+            call(Command::SubmitLocalPairingPin {
+                identifier: "stale-attempt".into(),
+                pin: "123456".into(),
+            })
+            .is_err()
+        );
+        assert!(
+            call(Command::SubmitLocalPairingPin {
+                identifier: identifier.clone(),
+                pin: "123456".into(),
+            })
+            .is_err()
+        );
         call(Command::CancelPairing {
             identifier: identifier.clone(),
         })

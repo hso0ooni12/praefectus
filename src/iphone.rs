@@ -36,11 +36,11 @@ mod ddi;
 mod displays;
 mod pairing;
 pub use pairing::{IphonePairing, PairingUpdate};
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
 mod usb;
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "visionos", test))]
 mod video;
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
 pub use usb::observe_iphone_over_usb;
 
 use crate::{
@@ -115,7 +115,7 @@ impl IphoneConfig {
 /// Requires an existing lockdown trust relationship; never accepts a network mux endpoint.
 /// Returns secret plist bytes for protected import into the phone host, not logging.
 /// The public iOS setup PIN is not an identity credential: physical USB is the trust anchor.
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
 pub fn pair_iphone_over_usb(udid: &str) -> Result<Vec<u8>, ProtocolError> {
     use idevice::IdeviceService;
     use idevice::lockdown::LockdownClient;
@@ -275,7 +275,7 @@ struct Device {
 
 impl Device {
     fn preview(&self) -> Option<(Vec<u8>, CoordinateObservation)> {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "visionos"))]
         if let (Some(media), Some(record)) = (&self.media, &self.last)
             && !media.video.is_finished()
             && let Some(panel) = record.displays.first()
@@ -661,7 +661,7 @@ impl IphoneExecutor {
             }
             device.live |= live;
             let preview = if allow_video && device.allow_dynamic_input {
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", target_os = "visionos"))]
                 if device.media.is_some() && device.changed_at.elapsed() < Duration::from_millis(80)
                 {
                     tokio::time::sleep_until(
@@ -1378,7 +1378,7 @@ fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), Protocol
 struct Media {
     audio: JoinHandle<()>,
     video: JoinHandle<()>,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "visionos"))]
     frames: video::Frames,
     _client: DisplayServiceClient<Wire>,
 }
@@ -1444,23 +1444,23 @@ impl Media {
             .await
             .map_err(|_| service_error())?
             .map_err(|_| service_error())?;
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "visionos"))]
         let frames = video::Frames::default();
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "visionos"))]
         let reader = frames.clone();
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "visionos"))]
         let decode = device.live && device.allow_dynamic_input;
         let media = Self {
             audio: tokio::spawn(async move { while audio.recv().await.is_ok() {} }),
             video: tokio::spawn(async move {
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", target_os = "visionos"))]
                 if decode {
                     return reader.receive(&video, first).await;
                 }
                 drop(first);
                 while video.recv().await.is_ok() {}
             }),
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "visionos"))]
             frames,
             _client: client,
         };
