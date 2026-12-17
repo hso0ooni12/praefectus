@@ -713,13 +713,15 @@ impl IphoneExecutor {
             } else {
                 changed
             };
-            let (controls, ax_status) = match (&mut subscription, coordinates.displays.first()) {
-                (Some(ax), Some(panel)) if live => {
-                    ax.sample(since, panel.width as f64 / panel.height as f64)
-                }
+            let (controls, ax_status) = match coordinates.displays.first() {
+                Some(panel) if live => sample_controls(
+                    &mut subscription,
+                    since,
+                    panel.width as f64 / panel.height as f64,
+                ),
                 _ => (serde_json::Value::Null, AxStatus::Unavailable),
             };
-            if live && !matches!(ax_status, AxStatus::Stale | AxStatus::GeometryMismatch) {
+            if live {
                 device.controls = subscription;
             }
             device.last = Some(coordinates.clone());
@@ -775,6 +777,22 @@ impl IphoneExecutor {
             Ok(visible_apps(apps))
         })
     }
+}
+
+fn sample_controls(
+    subscription: &mut Option<ax::Subscription>,
+    since: std::time::Instant,
+    aspect: f64,
+) -> (serde_json::Value, AxStatus) {
+    let result = match subscription {
+        Some(ax) => ax.sample(since, aspect),
+        None => (serde_json::Value::Null, AxStatus::Unavailable),
+    };
+    // A stale sample stays hidden while the healthy subscription awaits a newer push.
+    if result.1 == AxStatus::GeometryMismatch {
+        *subscription = None;
+    }
+    result
 }
 
 fn visible_apps(

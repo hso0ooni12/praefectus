@@ -237,6 +237,51 @@ fn pending_sample_preserves_changed_capture_cutoff_for_identical_images() {
     assert_eq!(controls.as_array().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn changed_previews_keep_ax_alive_until_a_new_enough_push_arrives() {
+    let changed = Instant::now() - Duration::from_secs(1);
+    let started = changed + Duration::from_millis(1);
+    let (tx, updates) = watch::channel(snapshot(Instant::now()));
+    let mut slot = Some(Subscription {
+        started,
+        cutoff: started,
+        updates,
+    });
+    let mut capture_started = Instant::now();
+    for _ in 0..3 {
+        // Each changed cached preview returns without waiting for another AX push.
+        capture_started = Instant::now();
+        Subscription::during(
+            &mut slot,
+            changed,
+            || panic!("a healthy subscription must not reconnect for a changed preview"),
+            async {},
+        )
+        .await;
+        assert_eq!(
+            super::super::sample_controls(&mut slot, capture_started, 0.5),
+            (serde_json::Value::Null, AxStatus::Stale)
+        );
+        assert!(!tx.is_closed(), "a rejected sample must not close AX");
+    }
+    // Identical subsequent pixels must not lower the latest capture cutoff.
+    tx.send_replace(snapshot(capture_started));
+    assert_eq!(
+        super::super::sample_controls(&mut slot, changed, 0.5),
+        (serde_json::Value::Null, AxStatus::Stale)
+    );
+    tx.send_replace(snapshot(capture_started + Duration::from_nanos(1)));
+    let (controls, status) = super::super::sample_controls(&mut slot, changed, 0.5);
+    assert_eq!(status, AxStatus::Ready);
+    assert_eq!(controls.as_array().unwrap().len(), 1);
+    // A different panel still invalidates the subscription.
+    assert_eq!(
+        super::super::sample_controls(&mut slot, changed, 2.0),
+        (serde_json::Value::Null, AxStatus::GeometryMismatch)
+    );
+    assert!(tx.is_closed());
+}
+
 #[test]
 fn status_is_content_free_and_never_returns_controls_outside_frame_bounds() {
     let at = Instant::now();
