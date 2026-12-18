@@ -661,14 +661,6 @@ impl IphoneExecutor {
             }
             device.live |= live;
             let preview = if allow_video && device.allow_dynamic_input {
-                #[cfg(any(target_os = "ios", target_os = "visionos"))]
-                if device.media.is_some() && device.changed_at.elapsed() < Duration::from_millis(80)
-                {
-                    tokio::time::sleep_until(
-                        (device.changed_at + Duration::from_millis(80)).into(),
-                    )
-                    .await;
-                }
                 device.preview()
             } else {
                 None

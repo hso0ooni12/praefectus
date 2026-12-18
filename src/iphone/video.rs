@@ -127,7 +127,8 @@ mod apple {
                 let image = (len > 0 && len <= 16 * 1024 * 1024)
                     .then(|| std::slice::from_raw_parts(bytes, len).to_vec());
                 libc::free(bytes.cast());
-                image
+                // Encoding and copying can outlast either freshness window.
+                image.filter(|_| decoder.1.can_preview(changed, Instant::now()))
             }
         }
 
