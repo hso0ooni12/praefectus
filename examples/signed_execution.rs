@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let engine = Engine::new(
         FakeList::default(),
-        directory.path().join("ledger"),
+        directory.path().join("state").join("ledger.jsonl"),
         verifier,
     );
     let report = engine.execute(&request, &CancellationToken::default())?;
