@@ -6,10 +6,10 @@ use praefectus::semantic::SemanticTargetRef;
 use praefectus::{
     AckState, Action, ActionCapability, ActionRequest, AuthorityGrant, BackgroundSupport,
     CancellationToken, Capabilities, DeliveryRoute, Direction, DispatchError, DispatchReceipt,
-    Ed25519AuthorityVerifier, Effect, Engine, Evidence, Executor, InteractionMode, Observation,
-    PROTOCOL_VERSION, ProtocolError, ResolvedTarget, SafetyClass, SessionIsolation,
-    SignedAuthority, TargetRef, Terminal, VerificationPolicy, canonical_authority_bytes,
-    normalized_action_hash, now_ms,
+    Ed25519AuthorityVerifier, Effect, EffectKnowledge, Engine, Evidence, Executor, FailureCode,
+    InteractionMode, Observation, PROTOCOL_VERSION, ProtocolError, ResolvedTarget, SafetyClass,
+    SessionIsolation, SignedAuthority, TargetRef, Terminal, VerificationPolicy,
+    canonical_authority_bytes, check_protocol_boundary, normalized_action_hash, now_ms,
 };
 use serde_json::json;
 
@@ -148,12 +148,30 @@ impl Executor for FakeList {
 
     fn dispatch(
         &self,
-        _: &Action,
+        action: &Action,
         _: &ResolvedTarget,
         _: &VerificationPolicy,
-        _: &CancellationToken,
-        _: i64,
+        cancellation: &CancellationToken,
+        deadline: i64,
     ) -> Result<DispatchReceipt, DispatchError> {
+        if !matches!(
+            action,
+            Action::Scroll {
+                direction: Direction::Down,
+                amount: 1
+            }
+        ) {
+            return Err(DispatchError {
+                message: "this example only scrolls down one row".into(),
+                effect: EffectKnowledge::NoEffect,
+                code: FailureCode::Unsupported,
+            });
+        }
+        check_protocol_boundary(cancellation, deadline).map_err(|_| DispatchError {
+            message: "cancelled or expired before scrolling".into(),
+            effect: EffectKnowledge::NoEffect,
+            code: FailureCode::DispatchFailed,
+        })?;
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(DispatchReceipt {
             backend: "fake-list".into(),
