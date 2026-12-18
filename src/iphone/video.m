@@ -1,6 +1,40 @@
 #import <Foundation/Foundation.h>
 #import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
 #import <VideoToolbox/VideoToolbox.h>
+
+bool pf_jpeg_geometry(const uint8_t *bytes, size_t length, int64_t *width, int64_t *height) {
+    @autoreleasepool {
+        if (length < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 ||
+            bytes[length - 2] != 0xff || bytes[length - 1] != 0xd9) return false;
+        NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:length freeWhenDone:NO];
+        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (!source) return false;
+        bool valid = false;
+        if (CGImageSourceGetStatus(source) == kCGImageStatusComplete &&
+            CGImageSourceGetCount(source) == 1 && CGImageSourceGetType(source) &&
+            CFEqual(CGImageSourceGetType(source), CFSTR("public.jpeg"))) {
+            NSDictionary *info = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+            NSUInteger w = [info[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+            NSUInteger h = [info[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
+            NSNumber *orientation = info[(__bridge NSString *)kCGImagePropertyOrientation];
+            if (w && h && w <= 16384 && h <= 16384 && w * h <= 16 * 1024 * 1024 &&
+                (!orientation || orientation.integerValue == 1)) {
+                NSDictionary *options = @{(__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES};
+                CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+                valid = image && CGImageGetWidth(image) == w && CGImageGetHeight(image) == h &&
+                        CGImageSourceGetStatusAtIndex(source, 0) == kCGImageStatusComplete;
+                if (image) CGImageRelease(image);
+                if (valid) {
+                    *width = w;
+                    *height = h;
+                }
+            }
+        }
+        CFRelease(source);
+        return valid;
+    }
+}
 
 @interface PFVideo : NSObject {
     NSData *sets[3]; // VPS, SPS, PPS

@@ -660,7 +660,8 @@ impl IphoneExecutor {
                 device.display = display;
             }
             device.live |= live;
-            let preview = if allow_video && device.allow_dynamic_input {
+            let allow_preview = live && allow_video && device.allow_dynamic_input;
+            let preview = if allow_preview {
                 device.preview()
             } else {
                 None
@@ -678,7 +679,7 @@ impl IphoneExecutor {
                 if let Some(frame) = preview {
                     return Ok(frame);
                 }
-                let frame = capture(device).await;
+                let frame = capture(device, capture_format(allow_preview)).await;
                 #[cfg(any(target_os = "ios", target_os = "visionos"))]
                 if device.live
                     && device.allow_dynamic_input
@@ -689,7 +690,7 @@ impl IphoneExecutor {
                 }
                 frame
             };
-            let (png, coordinates) = if let Some((adapter, port)) = route {
+            let (bytes, coordinates) = if let Some((adapter, port)) = route {
                 ax::Subscription::during(
                     &mut subscription,
                     changed,
@@ -723,7 +724,7 @@ impl IphoneExecutor {
             }
             device.last = Some(coordinates.clone());
             Ok(IphoneLiveObservation {
-                bytes: png,
+                bytes,
                 coordinates,
                 controls,
                 ax_status,
@@ -838,15 +839,50 @@ async fn bounded<T>(
     }
 }
 
-async fn capture(device: &mut Device) -> Result<(Vec<u8>, CoordinateObservation), ProtocolError> {
+fn capture_format(allow_lossy: bool) -> ImageFormat {
+    if allow_lossy && cfg!(any(target_os = "ios", target_os = "visionos")) {
+        ImageFormat::Jpeg
+    } else {
+        ImageFormat::Png
+    }
+}
+
+async fn capture(
+    device: &mut Device,
+    format: ImageFormat,
+) -> Result<(Vec<u8>, CoordinateObservation), ProtocolError> {
     let display = device.display.as_ref().map(|(id, _)| id.as_str());
-    let png = device
+    let bytes = device
         .capture
-        .take_screenshot(display, ImageFormat::Png)
+        .take_screenshot(display, format)
         .await
         .map_err(|_| service_error())?;
-    let screen = screen_from_png(png, &device.rsd.uuid)?;
+    let screen = screen_from_capture(bytes, &device.rsd.uuid, format)?;
     bind_display(device, screen)
+}
+
+fn screen_from_capture(
+    bytes: Vec<u8>,
+    device_identity: &str,
+    format: ImageFormat,
+) -> Result<IphoneScreen, ProtocolError> {
+    // CoreDevice may return PNG even for a JPEG request.
+    if format == ImageFormat::Png || bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return screen_from_png(bytes, device_identity);
+    }
+    #[cfg(any(target_os = "ios", target_os = "visionos"))]
+    if bytes.len() <= 32 * 1024 * 1024 {
+        unsafe extern "C" {
+            fn pf_jpeg_geometry(bytes: *const u8, len: usize, w: *mut i64, h: *mut i64) -> bool;
+        }
+        let (mut width, mut height) = (0, 0);
+        // SAFETY: ImageIO borrows the buffer synchronously; both outputs are local.
+        if unsafe { pf_jpeg_geometry(bytes.as_ptr(), bytes.len(), &mut width, &mut height) } {
+            let content = hash_bytes(&bytes);
+            return screen_with_geometry(bytes, device_identity, width, height, content);
+        }
+    }
+    Err(service_error())
 }
 
 fn bind_display(
@@ -920,6 +956,7 @@ fn image_fence(bytes: &[u8]) -> Result<(i64, i64, String), ProtocolError> {
     let info = reader
         .next_frame(&mut pixels)
         .map_err(|_| service_error())?;
+    reader.finish().map_err(|_| service_error())?;
     if info.width == 0 || info.height == 0 || info.width > 16384 || info.height > 16384 {
         return Err(service_error());
     }
@@ -1083,7 +1120,7 @@ impl Executor for IphoneExecutor {
         deadline: i64,
     ) -> Result<Observation, ProtocolError> {
         self.run(cancellation, deadline, async |device| {
-            let (_, live) = capture(device).await?;
+            let (_, live) = capture(device, ImageFormat::Png).await?;
             Ok(Observation {
                 evidence: Evidence {
                     observation_hash: live.snapshot_content_hash,
@@ -1115,7 +1152,7 @@ impl Executor for IphoneExecutor {
             let record = device.last.clone().ok_or_else(stale)?;
             validate_fence(&record, &record, target)?;
             if !device.allow_dynamic_input {
-                let (_, live) = capture(device).await?;
+                let (_, live) = capture(device, ImageFormat::Png).await?;
                 if live.snapshot_content_hash != record.snapshot_content_hash
                     || live.display_geometry_hash != record.display_geometry_hash
                 {
@@ -1217,7 +1254,7 @@ impl Executor for IphoneExecutor {
                 validate_fence(&record, &record, to)?;
             }
             if !dynamic_input(action, device.allow_dynamic_input) {
-                let (_, live) = capture(device).await?;
+                let (_, live) = capture(device, ImageFormat::Png).await?;
                 validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
             }
             // Stream negotiation itself is an externally visible device effect.
@@ -1685,7 +1722,8 @@ async fn perform(
         device.input = Some(IndigoInput::new(client));
     }
     let record = device.last.clone().ok_or_else(stale)?;
-    let (_, live) = capture(device).await?;
+    let format = capture_format(dynamic_input(action, device.allow_dynamic_input));
+    let (_, live) = capture(device, format).await?;
     let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
     let Some(mut touch) = touch else {
         check_protocol_boundary(cancellation, deadline)?;
@@ -2981,6 +3019,35 @@ mod tests {
             writer.write_image_data(&[0, 1, 0]).unwrap();
         }
         bytes
+    }
+
+    #[test]
+    fn compressed_capture_accepts_complete_png_fallback_with_the_same_fence() {
+        let mut png = palette_png(&[255, 0, 0, 0, 255, 0], "fallback");
+        let strict = screen_from_capture(png.clone(), "test", ImageFormat::Png).unwrap();
+        let fallback = screen_from_capture(png.clone(), "test", ImageFormat::Jpeg).unwrap();
+        assert_eq!(
+            strict.coordinates.snapshot_content_hash,
+            fallback.coordinates.snapshot_content_hash
+        );
+        assert_eq!(
+            strict.coordinates.display_geometry_hash,
+            fallback.coordinates.display_geometry_hash
+        );
+        png.truncate(png.len() - 12); // Missing IEND despite a complete pixel buffer.
+        assert!(screen_from_capture(png, "test", ImageFormat::Jpeg).is_err());
+    }
+
+    #[test]
+    fn compressed_capture_is_opt_in_and_rejects_marker_only_images() {
+        assert_eq!(capture_format(false), ImageFormat::Png);
+        assert_eq!(
+            capture_format(true) == ImageFormat::Jpeg,
+            cfg!(any(target_os = "ios", target_os = "visionos"))
+        );
+        for format in [ImageFormat::Png, ImageFormat::Jpeg] {
+            assert!(screen_from_capture(vec![0xff, 0xd8, 0xff, 0xd9], "test", format).is_err());
+        }
     }
 
     #[test]
