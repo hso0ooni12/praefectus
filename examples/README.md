@@ -15,7 +15,7 @@ cargo run --example capabilities
 - `Engine::new` with a host-selected ledger path
 - `Engine::capabilities` without credentials
 - `Engine::status` for an unknown operation ID (`None` when the ledger has no claim)
-- Why `execute` stays library-only (`DenyAuthority` cannot authorize dispatch)
+- Why this example cannot dispatch actions (`DenyAuthority` rejects authorization)
 
 ## Quick Start
 
@@ -49,11 +49,3 @@ desktop observations or call links.
 
 Run `cargo test --locked --example facetime_host` for construction/readback
 regressions. These tests do not establish connected calls or media behavior.
-
-## Directory Structure
-
-```
-examples/
-├── README.md
-└── capabilities.rs
-```

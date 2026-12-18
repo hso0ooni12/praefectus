@@ -115,9 +115,6 @@ fn run(arguments: Vec<String>) -> Result<(serde_json::Value, u8), CliError> {
             other => return Err(usage(format!("unknown option: {other}"))),
         }
     }
-    if no_yolo {
-        persist_no_yolo(true).map_err(|error| protocol("protocol_error", error))?;
-    }
     let Some(command) = arguments.first().map(String::as_str) else {
         return Err(usage(
             "usage: praefectus [--no-yolo] execute|status|capabilities|surfaces|observe|observe-surface|allow-global-input",
@@ -133,7 +130,13 @@ fn run(arguments: Vec<String>) -> Result<(serde_json::Value, u8), CliError> {
         .cloned()
         .collect();
     let (ledger, positional, parsed_no_yolo) = parse_arguments(&arguments)?;
-    if parsed_no_yolo {
+    if no_yolo || parsed_no_yolo {
+        if command == "allow-global-input" && positional == ["allow"] {
+            return Err(usage("allow conflicts with --no-yolo"));
+        }
+        if command == "allow-global-input" && (positional.is_empty() || positional == ["deny"]) {
+            return run_allow_global_input(vec!["deny"]);
+        }
         persist_no_yolo(true).map_err(|error| protocol("protocol_error", error))?;
     }
     match command {
@@ -416,7 +419,7 @@ fn run_allow_global_input(positional: Vec<&str>) -> Result<(serde_json::Value, u
             serialize(persist_no_yolo(false).map_err(|error| protocol("protocol_error", error))?)?,
             0,
         )),
-        ["deny"] | ["--no-yolo"] => Ok((
+        ["deny"] => Ok((
             serialize(persist_no_yolo(true).map_err(|error| protocol("protocol_error", error))?)?,
             0,
         )),

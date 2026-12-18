@@ -147,6 +147,16 @@ fn no_yolo_persists_global_input_restriction() {
     assert_eq!(restricted_value["data"]["no_yolo"], true);
     assert_eq!(restricted_value["data"]["persisted"], true);
 
+    for args in [
+        ["--no-yolo", "allow-global-input", "allow"],
+        ["allow-global-input", "allow", "--no-yolo"],
+    ] {
+        assert_eq!(run_with_env(&args, "", &env).status.code(), Some(2));
+        let state = run_with_env(&["allow-global-input"], "", &env);
+        let value: serde_json::Value = serde_json::from_slice(&state.stdout).unwrap();
+        assert_eq!(value["data"]["allowed"], false);
+    }
+
     let restored = run_with_env(&["allow-global-input", "allow"], "", &env);
     assert_eq!(restored.status.code(), Some(0));
     let restored_value: serde_json::Value =

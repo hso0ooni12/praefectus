@@ -13,13 +13,13 @@ cargo install --locked praefectus
 praefectus capabilities
 ```
 
-Look for `"ok":true`. Check `data.permissions` and `data.supported_actions` to see what the backend advertises for your session. A successful check does not mean every action is available on every target.
+Look for `"ok":true` and check `data.permissions` and `data.supported_actions`. In this checkout, the CLI lists only element actions. The library reports the full backend capabilities. Availability still depends on the target.
 
 ## Try the Rust library
 
 In your Rust project, run `cargo add praefectus`. Version 0.9.1 accepts `VerifyingKey` values from `ed25519-dalek` 2 and 3. For an empty keyring, use `Ed25519AuthorityVerifier::default()` instead of `new([])` because Rust needs a key type to infer the latter.
 
-To try the CLI and library without installing either, run these commands from the Praefectus repository root:
+`cargo install` and `cargo add` above use crates.io. Unlike the tagged `v0.9.1` CLI, this checkout rejects `click` and `move` at the command boundary. To try this checkout, run from the repository root:
 
 ```sh
 cargo run --locked -- capabilities
@@ -59,7 +59,7 @@ Global input is allowed by default and can reach the wrong window if focus chang
 
 `execute --self-authorize-no-host-boundary` reads one JSON object from stdin with `observation` (the `data` from a recent `observe` or `observe-surface` response), `tag` (a short tag from that exact observation), and `action` (a protocol action object). Optional `interaction_mode` defaults to `interactive`; optional `verification` defaults to `none`, except `set_value`, which defaults to a hash of the supplied value. For example, select an observed tag, then send `{"observation": OBSERVATION, "tag": "e1", "action": {"kind": "invoke"}}` on stdin. `OBSERVATION` represents the actual observation object, not a literal JSON value. The snapshot expires quickly and the native backend revalidates its stored fence and live target before dispatch. Do not reuse a tag with a different snapshot.
 
-The command supports `invoke`, `set_value`, `type_text`, `press`, `click`, `hotkey`, `paste`, `move`, `scroll`, `select_text`, and `perform_secondary_action`, subject to native platform capabilities. The action object uses the library's strict protocol fields. The command generates an ephemeral key, signs one short-lived grant bound to the complete request, and verifies it using `Ed25519AuthorityVerifier`. This self-signing same-user CLI establishes no independent host-authority boundary; trusted hosts should inject their own verifier through the library. It never retries an action. A successful terminal returns the full report in `data`; a non-success terminal returns exit 3 with the full report in `error.report`, including `outcome_unknown` when verification cannot establish the result. Reconcile the actual state before any retry. Screenshot bytes, typed text, clipboard contents, selectors, credentials, and backend detail are excluded from output and trajectory logs.
+The command supports `invoke`, `set_value`, `type_text`, `press`, `hotkey`, `paste`, `scroll`, `select_text`, and `perform_secondary_action`, subject to native platform capabilities. The action object uses the library's strict protocol fields. The command generates an ephemeral key, signs one short-lived grant bound to the complete request, and verifies it using `Ed25519AuthorityVerifier`. This self-signing same-user CLI establishes no independent host-authority boundary; trusted hosts should inject their own verifier through the library. It never retries an action. A successful terminal returns the full report in `data`; a non-success terminal returns exit 3 with the full report in `error.report`, including `outcome_unknown` when verification cannot establish the result. Reconcile the actual state before any retry. Screenshot bytes, typed text, clipboard contents, selectors, credentials, and backend detail are excluded from output and trajectory logs.
 
 ## Library
 
@@ -72,7 +72,7 @@ Use `Engine<E>` with a host-selected `Executor` and `AuthorityVerifier`. Protoco
 Check `supported_actions` for `click`, `type_text`, `press`, `paste`, `hotkey`, `move`, and `scroll`. Platform limits also apply:
 
 - macOS supports `select_text` with range readback and `perform_secondary_action` for allowlisted actions the live element still advertises. The latter excludes the activation action and applies the same checks as `invoke` to activation equivalents. Scrolling uses the accessibility page-scroll action when available and a per-process wheel event otherwise. Both report the per-process route.
-- Only the macOS native backend advertises `drag`. It requires two fenced coordinate targets, both bound by the action hash. The CLI accepts element tags, not coordinate targets, so use the library for drag.
+- Use the library for `click`, `move`, and `drag`. Only the macOS native backend advertises `drag`. It requires two fenced coordinate targets, both bound by the action hash.
 - Windows supports one-step semantic scrolling when UIA reports the matching scroll pattern.
 - Linux X11 display validation requires an authenticated native Xorg peer, RandR topology, and no XWAYLAND extension. Global input requires XTEST. Wayland supports portal screenshots only. It does not send global input through XWayland.
 
