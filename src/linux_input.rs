@@ -79,20 +79,25 @@ fn connect_x11() -> Result<(RustConnection, usize), NativeError> {
     Ok((connection, screen))
 }
 
-fn keysym_for_name(name: &str) -> Option<u32> {
-    KEY_NAME_TO_KEYSYM.get(name).copied()
+pub(crate) fn keysym_for_name(name: &str) -> Option<u32> {
+    KEY_NAME_TO_KEYSYM.get(name).copied().or_else(|| {
+        let ch = name.parse::<char>().ok()?;
+        (ch != '\0').then(|| character_to_keysym(ch))
+    })
 }
 
 fn character_to_keysym(ch: char) -> u32 {
     match ch {
-        ' '..='~' => ch as u32,
         '\t' => 0xff09,
         '\n' => 0xff0d,
+        '\u{100}'.. => 0x0100_0000 | ch as u32,
         _ => ch as u32,
     }
 }
 
-fn keysym_to_keycode(connection: &RustConnection, keysym: u32) -> Result<u8, NativeError> {
+fn keyboard_mapping(
+    connection: &RustConnection,
+) -> Result<impl Fn(u32) -> Result<(u8, bool), NativeError>, NativeError> {
     let setup = connection.setup();
     let min_keycode = setup.min_keycode;
     let max_keycode = setup.max_keycode;
@@ -103,16 +108,23 @@ fn keysym_to_keycode(connection: &RustConnection, keysym: u32) -> Result<u8, Nat
         .reply()
         .map_err(|_| NativeError)?;
     let per_keycode = mapping.keysyms_per_keycode as usize;
+    Ok(move |keysym| lookup_key(&mapping.keysyms, per_keycode, min_keycode, keysym))
+}
+
+fn lookup_key(
+    keysyms: &[u32],
+    per_keycode: usize,
+    min_keycode: u8,
+    keysym: u32,
+) -> Result<(u8, bool), NativeError> {
     if per_keycode == 0 {
         return Err(NativeError);
     }
-    for keycode_offset in 0..count as usize {
-        for level in 0..per_keycode {
-            let idx = keycode_offset * per_keycode + level;
-            if idx < mapping.keysyms.len() && mapping.keysyms[idx] == keysym {
-                return u8::try_from(min_keycode as u32 + keycode_offset as u32)
-                    .map_err(|_| NativeError);
-            }
+    // Only the base and Shift levels can be delivered without switching groups.
+    for (offset, row) in keysyms.chunks_exact(per_keycode).enumerate() {
+        if let Some(level) = row.iter().take(2).position(|&symbol| symbol == keysym) {
+            let code = u8::try_from(usize::from(min_keycode) + offset).map_err(|_| NativeError)?;
+            return Ok((code, level == 1));
         }
     }
     Err(NativeError)
@@ -195,17 +207,17 @@ pub(crate) fn native_type_text(
     if clear {
         native_hotkey(&["ctrl", "a"])?;
         std::thread::sleep(std::time::Duration::from_millis(10));
-        native_press("backspace", 1, None)?;
+        native_hotkey(&["backspace"])?;
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let (connection, screen) = input_connection()?;
     let root = connection.setup().roots[screen].root;
+    let lookup = keyboard_mapping(&connection)?;
     for ch in text.chars() {
-        let keysym = character_to_keysym(ch);
-        let keycode = keysym_to_keycode(&connection, keysym)?;
+        let (keycode, shifted) = lookup(character_to_keysym(ch))?;
         let send = send_event(&connection, root);
-        if ch.is_uppercase() || is_shift_symbol(ch) {
-            let shift = keysym_to_keycode(&connection, XK_SHIFT_L)?;
+        if shifted {
+            let (shift, _) = lookup(XK_SHIFT_L)?;
             chord(&[shift, keycode], send)?;
         } else {
             chord(&[keycode], send)?;
@@ -217,37 +229,8 @@ pub(crate) fn native_type_text(
         }
     }
     if press_return {
-        let return_kc = keysym_to_keycode(&connection, XK_RETURN)?;
+        let (return_kc, _) = lookup(XK_RETURN)?;
         chord(&[return_kc], send_event(&connection, root))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn native_press(
-    key: &str,
-    count: u32,
-    delay_ms: Option<u64>,
-) -> Result<(), NativeError> {
-    if count == 0 || key.is_empty() {
-        return Err(NativeError);
-    }
-    let (connection, screen) = input_connection()?;
-    let root = connection.setup().roots[screen].root;
-    let keysym = keysym_for_name(key)
-        .unwrap_or_else(|| key.chars().next().map(character_to_keysym).unwrap_or(0));
-    if keysym == 0 {
-        return Err(NativeError);
-    }
-    let keycode = keysym_to_keycode(&connection, keysym)?;
-    for i in 0..count {
-        if i > 0 {
-            if let Some(delay) = delay_ms {
-                if delay > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                }
-            }
-        }
-        chord(&[keycode], send_event(&connection, root))?;
     }
     Ok(())
 }
@@ -287,13 +270,19 @@ pub(crate) fn native_hotkey(keys: &[&str]) -> Result<(), NativeError> {
     }
     let (connection, screen) = input_connection()?;
     let root = connection.setup().roots[screen].root;
+    let lookup = keyboard_mapping(&connection)?;
     let mut keycodes = Vec::with_capacity(keys.len());
+    let mut needs_shift = false;
+    let mut has_shift = false;
     for key in keys {
-        let keysym = keysym_for_name(key)
-            .or_else(|| key.chars().next().map(character_to_keysym))
-            .ok_or(NativeError)?;
-        let keycode = keysym_to_keycode(&connection, keysym)?;
+        let keysym = keysym_for_name(key).ok_or(NativeError)?;
+        let (keycode, shifted) = lookup(keysym)?;
+        needs_shift |= shifted;
+        has_shift |= matches!(keysym, XK_SHIFT_L | XK_SHIFT_R);
         keycodes.push(keycode);
+    }
+    if needs_shift && !has_shift {
+        keycodes.insert(0, lookup(XK_SHIFT_L)?.0);
     }
     chord(&keycodes, send_event(&connection, root))
 }
@@ -524,32 +513,6 @@ fn parse_swaymsg_outputs(stdout: &[u8]) -> Result<Value, NativeError> {
 
 // ── keysym table ────────────────────────────────────────────────────────────
 
-fn is_shift_symbol(ch: char) -> bool {
-    matches!(
-        ch,
-        '!' | '@'
-            | '#'
-            | '$'
-            | '%'
-            | '^'
-            | '&'
-            | '*'
-            | '('
-            | ')'
-            | '_'
-            | '+'
-            | '{'
-            | '}'
-            | '|'
-            | ':'
-            | '"'
-            | '<'
-            | '>'
-            | '?'
-            | '~'
-    )
-}
-
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_TAB: u32 = 0xff09;
 const XK_RETURN: u32 = 0xff0d;
@@ -705,12 +668,20 @@ mod tests {
     }
 
     #[test]
-    fn needs_shift_contains_uppercase_and_symbols() {
-        assert!(is_shift_symbol('!'));
-        assert!(is_shift_symbol('@'));
-        assert!(is_shift_symbol('#'));
-        assert!(!is_shift_symbol('a'));
-        assert!(!is_shift_symbol('1'));
+    fn key_names_only_fall_back_to_one_non_nul_character() {
+        assert_eq!(keysym_for_name("enterx"), None);
+        assert_eq!(keysym_for_name("\0"), None);
+        assert_eq!(keysym_for_name("é"), Some(0xe9));
+    }
+
+    #[test]
+    fn shift_depends_on_keyboard_level_not_us_punctuation() {
+        let map = ['&', '1', '@', 'a', 'A', 'ä'].map(character_to_keysym);
+        let lookup = |ch| lookup_key(&map, 3, 10, character_to_keysym(ch));
+        assert_eq!(lookup('&').unwrap(), (10, false));
+        assert_eq!(lookup('1').unwrap(), (10, true));
+        assert_eq!(lookup('A').unwrap(), (11, true));
+        assert!(lookup('@').is_err());
     }
 
     #[test]

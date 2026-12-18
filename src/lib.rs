@@ -1603,7 +1603,7 @@ impl NativeRuntime {
     fn press(&self, _key: &str, _count: u32, _delay_ms: Option<u64>) -> Result<(), NativeError> {
         #[cfg(target_os = "linux")]
         {
-            return linux_input::native_press(_key, _count, _delay_ms);
+            return linux_input::native_hotkey(&[_key]);
         }
         #[cfg(windows)]
         {
@@ -5979,7 +5979,6 @@ impl NativeExecutor {
         Ok(())
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn preflight_input_text(text: &str) -> Result<(), DispatchError> {
         if text.contains('\0') {
             return Err(no_effect("native text cannot contain NUL"));
@@ -6000,7 +5999,6 @@ impl NativeExecutor {
         {
             return Err(no_effect("type action parameters are invalid"));
         }
-        #[cfg(any(windows, target_os = "macos"))]
         Self::preflight_input_text(text)?;
         let mut effect_started = false;
         if clear {
@@ -6534,6 +6532,10 @@ impl NativeExecutor {
                 count,
                 delay_ms,
             } => {
+                #[cfg(target_os = "linux")]
+                if linux_input::keysym_for_name(key).is_none() {
+                    return Err(no_effect("unknown key name"));
+                }
                 for index in 0..*count {
                     Self::check_partial_dispatch(
                         index,
@@ -6559,11 +6561,17 @@ impl NativeExecutor {
             }
             Action::Paste { text } => {
                 Self::check_before_effect(cancellation, deadline_at_ms)?;
-                #[cfg(any(windows, target_os = "macos"))]
                 Self::preflight_input_text(text)?;
                 self.runtime.paste(text)
             }
             Action::Hotkey { keys } => {
+                #[cfg(target_os = "linux")]
+                if keys
+                    .iter()
+                    .any(|key| linux_input::keysym_for_name(key).is_none())
+                {
+                    return Err(no_effect("unknown key name"));
+                }
                 let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
                 Self::check_before_effect(cancellation, deadline_at_ms)?;
                 self.runtime.hotkey(&keys)
@@ -8890,7 +8898,6 @@ mod tests {
         assert_ne!(hash5, hash6);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn input_guard_preflights_entire_text_before_clear_or_paste() {
         let mut text = "🦀!".repeat(65);
