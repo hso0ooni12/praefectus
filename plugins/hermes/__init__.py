@@ -35,16 +35,7 @@ _SET_VALUE_ACTION = _object(
     {"kind": {"const": "set_value"}, "value": {"type": "string", "maxLength": 16384}},
     ["kind", "value"],
 )
-_CLICK_ACTION = _object(
-    {
-        "kind": {"const": "click"},
-        "button": {"const": "left"},
-        "count": {"const": 1},
-        "allow_coordinate_fallback": {"const": False},
-    },
-    ["kind", "button", "count", "allow_coordinate_fallback"],
-)
-_ACTION = {"oneOf": [_INVOKE_ACTION, _SET_VALUE_ACTION, _CLICK_ACTION]}
+_ACTION = {"oneOf": [_INVOKE_ACTION, _SET_VALUE_ACTION]}
 
 _IDENTIFIER = {
     "type": "string",
@@ -112,7 +103,6 @@ _REQUEST = _object(
 _REQUEST["oneOf"] = [
     {"properties": {"action": _INVOKE_ACTION, "verification": _NO_VERIFICATION}},
     {"properties": {"action": _SET_VALUE_ACTION, "verification": _VALUE_VERIFICATION}},
-    {"properties": {"action": _CLICK_ACTION, "verification": _NO_VERIFICATION}},
 ]
 
 EXECUTE_SCHEMA = {
@@ -306,8 +296,9 @@ def _receipt(receipt: Any) -> dict[str, Any] | None:
                 "warnings",
             ),
         )
+        or not isinstance(receipt.get("protocol_version"), int)
         or receipt.get("protocol_version") != 2
-        or receipt.get("action_name") not in ("invoke", "set_value", "click", "unknown")
+        or receipt.get("action_name") not in ("invoke", "set_value", "unknown")
         or not isinstance(receipt.get("action_hash"), str)
         or re.fullmatch(r"[0-9a-f]{64}", receipt["action_hash"]) is None
         or not isinstance(receipt.get("started_at_ms"), int)
@@ -323,8 +314,7 @@ def _receipt(receipt: Any) -> dict[str, Any] | None:
             isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", item)
             for item in receipt["fallback_chain"]
         )
-        or receipt.get("delivery_route")
-        not in ("target_addressed", "pointer", "unknown")
+        or receipt.get("delivery_route") not in ("target_addressed", "unknown")
         or receipt.get("session_isolation")
         not in ("shared_desktop", "host_isolated", "unknown")
         or receipt.get("interaction_mode")
@@ -388,14 +378,6 @@ def _valid_receipt_context(receipt: dict[str, Any], terminal_kind: Any) -> bool:
         receipt.get("interaction_mode"),
     ):
         return False
-    if (
-        receipt.get("action_name") == "click"
-        and receipt.get("delivery_route") != "pointer"
-    ) or (
-        receipt.get("action_name") in ("invoke", "set_value")
-        and receipt.get("delivery_route") != "target_addressed"
-    ):
-        return False
     if receipt.get("interaction_mode") == "interactive":
         return receipt.get("context_preservation") == "not_applicable"
     if receipt.get("session_isolation") == "host_isolated":
@@ -415,7 +397,7 @@ def _valid_receipt_context(receipt: dict[str, Any], terminal_kind: Any) -> bool:
 def _valid_terminal_effect(receipt: dict[str, Any], terminal_kind: Any) -> bool:
     if terminal_kind == "succeeded":
         return (
-            receipt.get("action_name") in ("invoke", "click")
+            receipt.get("action_name") == "invoke"
             and receipt.get("effect") in ("executed_unverified", "verified")
         ) or (
             receipt.get("action_name") == "set_value"
@@ -455,6 +437,7 @@ def _ack(
                 "state",
             ),
         )
+        or not isinstance(acknowledgement.get("protocol_version"), int)
         or acknowledgement.get("protocol_version") != 2
         or not isinstance(acknowledgement.get("operation_id"), str)
         or re.fullmatch(r"[A-Za-z0-9_:-]{1,256}", acknowledgement["operation_id"])
@@ -668,11 +651,9 @@ def _redact(result: Any, expected_operation_id: str | None = None) -> dict[str, 
         or not isinstance(display_geometry_hash, str)
         or re.fullmatch(r"[0-9a-f]{64}", display_geometry_hash) is None
         or not isinstance(supported_actions, list)
-        or len(supported_actions) > 12
         or not all(isinstance(action, str) for action in supported_actions)
         or len(supported_actions) != len(set(supported_actions))
         or not isinstance(action_capabilities, list)
-        or len(action_capabilities) > 12
         or not isinstance(permissions, dict)
         or not all(isinstance(allowed, bool) for allowed in permissions.values())
         or set(permissions) not in permission_shapes.get(platform, ())
@@ -682,7 +663,16 @@ def _redact(result: Any, expected_operation_id: str | None = None) -> dict[str, 
     pointer = {"click", "type_text", "press", "paste", "hotkey", "move", "scroll"}
     allowed_actions = semantic | ({"scroll"} if platform == "browser" else pointer)
     if platform == "macos":
-        allowed_actions |= {"drag", "select_text", "perform_secondary_action"}
+        allowed_actions |= {
+            "drag",
+            "select_text",
+            "perform_secondary_action",
+            "application",
+        }
+    if len(supported_actions) > len(allowed_actions) or len(action_capabilities) != len(
+        supported_actions
+    ):
+        return {"error": {"code": "praefectus_error"}}
     facts = []
     for fact in action_capabilities:
         if (
@@ -722,7 +712,6 @@ def _redact(result: Any, expected_operation_id: str | None = None) -> dict[str, 
     if (
         not set(supported_actions).issubset(allowed_actions)
         or len(facts) != len(set(facts))
-        or len(supported_actions) != len(facts)
         or set(supported_actions) != set(facts)
     ):
         return {"error": {"code": "praefectus_error"}}
@@ -795,8 +784,6 @@ def _valid_execution(result: dict[str, Any], request: dict[str, Any]) -> bool:
             not _is_recovery_receipt(receipt, terminal.get("kind"))
             and (
                 receipt.get("action_name") != action.get("kind")
-                or receipt.get("delivery_route")
-                != ("pointer" if action.get("kind") == "click" else "target_addressed")
                 or receipt.get("interaction_mode") != request.get("interaction_mode")
             )
         )
@@ -806,7 +793,7 @@ def _valid_execution(result: dict[str, Any], request: dict[str, Any]) -> bool:
         effect = receipt.get("effect")
         if effect == "unknown":
             return True
-        if action.get("kind") in ("invoke", "click"):
+        if action.get("kind") == "invoke":
             return (
                 verification.get("kind") == "none" and effect == "executed_unverified"
             )
@@ -818,7 +805,7 @@ def _valid_execution(result: dict[str, Any], request: dict[str, Any]) -> bool:
     if terminal.get("kind") != "succeeded":
         return True
     return (
-        action.get("kind") in ("invoke", "click")
+        action.get("kind") == "invoke"
         and verification.get("kind") == "none"
         and receipt.get("effect") == "executed_unverified"
     ) or (
@@ -895,15 +882,6 @@ def _valid_proposal(args: Any) -> bool:
         return False
     if action == {"kind": "invoke"}:
         return verification == {"kind": "none"}
-    if action == {
-        "kind": "click",
-        "button": "left",
-        "count": 1,
-        "allow_coordinate_fallback": False,
-    }:
-        return args["interaction_mode"] == "interactive" and verification == {
-            "kind": "none"
-        }
     if (
         action.get("kind") != "set_value"
         or set(action) != {"kind", "value"}

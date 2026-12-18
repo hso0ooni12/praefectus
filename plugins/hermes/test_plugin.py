@@ -119,18 +119,6 @@ def outcome_unknown(
     }
 
 
-def pointer_succeeded(action_name="click"):
-    result = outcome_unknown()
-    terminal = result["acknowledgements"][0]["state"]["terminal"]
-    terminal["kind"] = "succeeded"
-    del terminal["message"]
-    receipt = terminal["receipt"]
-    receipt["action_name"] = action_name
-    receipt["delivery_route"] = "pointer"
-    receipt["effect"] = "executed_unverified"
-    return result
-
-
 def legacy_recovery(operation_id="op-1"):
     result = outcome_unknown(operation_id)
     receipt = result["acknowledgements"][0]["state"]["terminal"]["receipt"]
@@ -303,18 +291,19 @@ class PluginTest(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(result))
         self.assertFalse(result["acknowledgements"][0]["terminal"]["retry_safe"])
 
-    def test_execute_forwards_interactive_fenced_click_to_host_executor(self):
-        request = click_request()
-        with patch.object(
-            plugin, "_run_host_executor", return_value=pointer_succeeded()
-        ) as run:
-            result = json.loads(plugin._execute(request))
-        run.assert_called_once_with(request)
-        receipt = result["acknowledgements"][0]["terminal"]["receipt"]
-        self.assertEqual(receipt["action_name"], "click")
-        self.assertEqual(receipt["delivery_route"], "pointer")
-        self.assertEqual(receipt["interaction_mode"], "interactive")
-        self.assertEqual(receipt["effect"], "executed_unverified")
+    def test_rejects_click_receipts_and_float_protocol_versions(self):
+        click, ack, receipt = [outcome_unknown() for _ in range(3)]
+        click["acknowledgements"][0]["state"]["terminal"]["receipt"].update(
+            action_name="click", delivery_route="pointer"
+        )
+        ack["acknowledgements"][0]["protocol_version"] = 2.0
+        receipt["acknowledgements"][0]["state"]["terminal"]["receipt"][
+            "protocol_version"
+        ] = 2.0
+        for result in (click, ack, receipt):
+            self.assertEqual(
+                plugin._redact(result), {"error": {"code": "praefectus_error"}}
+            )
 
     def test_execute_fails_closed_without_host_authority(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -390,6 +379,10 @@ class PluginTest(unittest.TestCase):
         )
         self.assertFalse(plugin._SEMANTIC_TARGET["additionalProperties"])
         pairs = plugin.EXECUTE_SCHEMA["parameters"]["oneOf"]
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual(
+            plugin._ACTION["oneOf"], [plugin._INVOKE_ACTION, plugin._SET_VALUE_ACTION]
+        )
         self.assertEqual(
             pairs[0]["properties"],
             {"action": plugin._INVOKE_ACTION, "verification": plugin._NO_VERIFICATION},
@@ -416,6 +409,17 @@ class PluginTest(unittest.TestCase):
             },
             {**invoke_request(), "interaction_mode": "host_isolated"},
             {**invoke_request(), "interaction_mode": "unknown"},
+            click_request(),
+            {
+                **click_request(),
+                "action": {
+                    **click_request()["action"],
+                    "count": True,
+                    "allow_coordinate_fallback": 0,
+                },
+            },
+            {**invoke_request(), "deadline_at_ms": True},
+            {**invoke_request(), "verification_version": 2.0},
             {**click_request(), "interaction_mode": "background_only"},
             {
                 **invoke_request(),
@@ -719,7 +723,12 @@ class PluginTest(unittest.TestCase):
                         runtime["backend"] = "praefectus-linux"
                     actions = ["invoke", "set_value", *pointer]
                     if platform == "macos":
-                        actions += ["drag", "select_text", "perform_secondary_action"]
+                        actions += [
+                            "drag",
+                            "select_text",
+                            "perform_secondary_action",
+                            "application",
+                        ]
                         runtime["permissions"]["screen_recording"] = True
                         runtime["permissions"]["coordinate_capture"] = True
                     runtime["supported_actions"] = actions
@@ -788,6 +797,25 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(
             redacted["action_capabilities"], runtime["action_capabilities"][:2]
         )
+
+    def test_application_requires_macos_pointer_without_background_support(self):
+        for platform, route, support in (
+            ("macos", "pointer", "guarded"),
+            ("macos", "target_addressed", "unavailable"),
+            ("windows", "pointer", "unavailable"),
+        ):
+            runtime = runtime_capabilities(platform)
+            runtime["supported_actions"].append("application")
+            runtime["action_capabilities"].append(
+                {
+                    "action": "application",
+                    "delivery_route": route,
+                    "background_support": support,
+                }
+            )
+            self.assertEqual(
+                plugin._redact(runtime), {"error": {"code": "praefectus_error"}}
+            )
 
     def test_capabilities_reject_mismatched_background_facts(self):
         runtime = runtime_capabilities()

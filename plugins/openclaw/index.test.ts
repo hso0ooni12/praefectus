@@ -4,34 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { Value } from "typebox/value";
-import {
-  runHostExecutor,
-  type HostExecutor,
-  type PraefectusOptions,
-  type runPraefectus,
-} from "./cli.ts";
-import { praefectusPlugin, tools as pluginTools } from "./index.ts";
-
-function tools(
-  options: PraefectusOptions,
-  run?: typeof runPraefectus,
-  host?: HostExecutor,
-) {
-  if (!run && !host) return pluginTools(options);
-  return pluginTools(options, async (request) => {
-    if (
-      typeof request === "object" &&
-      request !== null &&
-      "operation" in request
-    ) {
-      if (request.operation === "capabilities")
-        return run?.("capabilities", undefined, options);
-      if (request.operation === "status" && "operation_id" in request)
-        return run?.("status", request.operation_id, options);
-    }
-    return host ? host(request) : runHostExecutor(request, options);
-  });
-}
+import { runHostExecutor } from "./cli.ts";
+import { praefectusPlugin, tools } from "./index.ts";
 
 const actionHash = "a".repeat(64);
 
@@ -210,7 +184,7 @@ describe("Praefectus OpenClaw tools", () => {
       },
       ok: true,
     };
-    const capabilities = pluginTools({}, async () => captured).find(
+    const capabilities = tools({}, async () => captured).find(
       (tool) => tool.name === "praefectus_capabilities",
     )!;
     expect((await capabilities.execute("cap", {} as never)).details).toEqual(
@@ -257,7 +231,7 @@ describe("Praefectus OpenClaw tools", () => {
         })),
       ],
     };
-    const capabilities = pluginTools({}, async () => base).find(
+    const capabilities = tools({}, async () => base).find(
       (tool) => tool.name === "praefectus_capabilities",
     )!;
     const output = await capabilities.execute("cap", {} as never);
@@ -281,13 +255,69 @@ describe("Praefectus OpenClaw tools", () => {
       { ...base, supported_actions: [...base.supported_actions, "unknown"] },
       { ...base, permissions: { ...base.permissions, global_input: "yes" } },
     ]) {
-      const tool = pluginTools({}, async () => invalid).find(
+      const tool = tools({}, async () => invalid).find(
         (item) => item.name === "praefectus_capabilities",
       )!;
       expect((await tool.execute("cap", {} as never)).details).toEqual({
         error: { code: "praefectus_error" },
       });
     }
+  });
+
+  test("validates macOS application facts before filtering native actions", async () => {
+    const application = {
+      action: "application",
+      delivery_route: "pointer",
+      background_support: "unavailable",
+    };
+    const facts = [
+      ...["invoke", "set_value", "select_text", "perform_secondary_action"].map(
+        (action) => ({
+          action,
+          delivery_route: "target_addressed",
+          background_support: "guarded",
+        }),
+      ),
+      ...["scroll", "type_text", "press", "paste", "hotkey"].map((action) => ({
+        action,
+        delivery_route: "per_process_event",
+        background_support: "guarded",
+      })),
+      ...["click", "drag", "move"].map((action) => ({
+        ...application,
+        action,
+      })),
+      application,
+    ];
+    const mac = {
+      ...windowsCapabilities(),
+      platform: "macos",
+      backend: "praefectus-macos-ax",
+    };
+    const read = async (action_capabilities: typeof facts, runtime = mac) => {
+      const tool = tools({}, async () => ({
+        ...runtime,
+        supported_actions: action_capabilities.map((fact) => fact.action),
+        action_capabilities,
+      })).find((tool) => tool.name === "praefectus_capabilities")!;
+      return (await tool.execute("cap", {} as never)).details;
+    };
+    expect(await read(facts)).toMatchObject({
+      supported_actions: ["invoke", "set_value"],
+      action_capabilities: facts.slice(0, 2),
+    });
+    expect(await read([application])).toMatchObject({
+      supported_actions: [],
+      action_capabilities: [],
+    });
+    const error = { error: { code: "praefectus_error" } };
+    expect(await read([application], windowsCapabilities())).toEqual(error);
+    expect(
+      await read([{ ...application, delivery_route: "target_addressed" }]),
+    ).toEqual(error);
+    expect(
+      await read([{ ...application, background_support: "guarded" }]),
+    ).toEqual(error);
   });
 
   test("registered reads use the execution bridge rather than the CLI", async () => {
@@ -375,15 +405,11 @@ describe("Praefectus OpenClaw tools", () => {
 
   test("passes only the action request to the host executor", async () => {
     const calls: unknown[][] = [];
-    const run = async (...args: unknown[]) => {
-      calls.push(args);
-      return outcomeUnknown();
-    };
     const hostExecutor = async (...args: unknown[]) => {
       calls.push(args);
       return { retry_safe: true, ...outcomeUnknown() };
     };
-    const registered = tools({}, run as never, hostExecutor as never);
+    const registered = tools({}, hostExecutor);
     const execute = registered.find(
       (tool) => tool.name === "praefectus_execute",
     )!;
@@ -434,6 +460,9 @@ describe("Praefectus OpenClaw tools", () => {
       },
     } as never);
     expect(names.sort()).toEqual([...manifest.contracts.tools].sort());
+    expect(Object.keys(manifest.configSchema.properties)).toEqual([
+      "hostExecutorCommand",
+    ]);
   });
 
   test("requires the core semantic target fence", () => {
@@ -453,14 +482,10 @@ describe("Praefectus OpenClaw tools", () => {
 
   test("rejects caller authority and unsupported actions before the host", async () => {
     const calls: unknown[] = [];
-    const execute = tools(
-      {},
-      async () => ({}),
-      async (request) => {
-        calls.push(request);
-        return outcomeUnknown();
-      },
-    ).find((tool) => tool.name === "praefectus_execute")!;
+    const execute = tools({}, async (request) => {
+      calls.push(request);
+      return outcomeUnknown();
+    }).find((tool) => tool.name === "praefectus_execute")!;
     for (const request of [
       { ...invokeRequest(), authority_ref: "caller-authority" },
       { ...invokeRequest(), session_isolation: "host_isolated" },
@@ -808,11 +833,9 @@ describe("Praefectus OpenClaw tools", () => {
       unverifiedSetValueSuccess,
       inconsistentRecoverySuccess,
     ]) {
-      const execute = tools(
-        {},
-        async () => ({}),
-        async () => childOutput,
-      ).find((tool) => tool.name === "praefectus_execute")!;
+      const execute = tools({}, async () => childOutput).find(
+        (tool) => tool.name === "praefectus_execute",
+      )!;
       const output = await execute.execute("call-1", invokeRequest());
       expect(output.details).toEqual({
         error: { code: "praefectus_error" },
@@ -831,11 +854,7 @@ describe("Praefectus OpenClaw tools", () => {
       const terminal = childOutput.acknowledgements[0].state.terminal;
       terminal.receipt.action_name = request.action.kind;
       terminal.receipt.effect = effect;
-      const registered = tools(
-        {},
-        async () => childOutput,
-        async () => childOutput,
-      );
+      const registered = tools({}, async () => childOutput);
       const execute = registered.find(
         (tool) => tool.name === "praefectus_execute",
       )!;
@@ -895,14 +914,10 @@ describe("Praefectus OpenClaw tools", () => {
 
   test("rejects mismatched verification before the host", async () => {
     const calls: unknown[] = [];
-    const execute = tools(
-      {},
-      async () => ({}),
-      async (request) => {
-        calls.push(request);
-        return outcomeUnknown();
-      },
-    ).find((tool) => tool.name === "praefectus_execute")!;
+    const execute = tools({}, async (request) => {
+      calls.push(request);
+      return outcomeUnknown();
+    }).find((tool) => tool.name === "praefectus_execute")!;
     const output = await execute.execute("call-1", {
       ...invokeRequest(),
       verification: {
@@ -924,11 +939,9 @@ describe("Praefectus OpenClaw tools", () => {
     terminal.receipt.action_name = "set_value";
     terminal.receipt.effect = "verified";
     delete (terminal as { message?: string }).message;
-    const execute = tools(
-      {},
-      async () => ({}),
-      async () => childOutput,
-    ).find((tool) => tool.name === "praefectus_execute")!;
+    const execute = tools({}, async () => childOutput).find(
+      (tool) => tool.name === "praefectus_execute",
+    )!;
     const output = await execute.execute("call-1", setValueRequest());
     expect(output.details).not.toHaveProperty("error");
     expect(JSON.stringify(output.details)).not.toContain("secret");
@@ -940,14 +953,10 @@ describe("Praefectus OpenClaw tools", () => {
     receipt.interaction_mode = "background_only";
     receipt.context_preservation = "unchanged_at_boundaries";
     const calls: unknown[] = [];
-    const execute = tools(
-      {},
-      async () => ({}),
-      async (request) => {
-        calls.push(request);
-        return childOutput;
-      },
-    ).find((tool) => tool.name === "praefectus_execute")!;
+    const execute = tools({}, async (request) => {
+      calls.push(request);
+      return childOutput;
+    }).find((tool) => tool.name === "praefectus_execute")!;
     const request = {
       ...invokeRequest(),
       interaction_mode: "background_only" as const,
@@ -961,11 +970,7 @@ describe("Praefectus OpenClaw tools", () => {
 
   test("accepts only nonretryable unknown facts for legacy torn claims", async () => {
     const recovery = legacyRecovery();
-    const registered = tools(
-      {},
-      async () => recovery,
-      async () => recovery,
-    );
+    const registered = tools({}, async () => recovery);
     const execute = registered.find(
       (tool) => tool.name === "praefectus_execute",
     )!;
@@ -995,14 +1000,10 @@ describe("Praefectus OpenClaw tools", () => {
     terminal.receipt.effect = "verified";
     delete (terminal as { message?: string }).message;
     const calls: unknown[] = [];
-    const execute = tools(
-      {},
-      async () => ({}),
-      async (request) => {
-        calls.push(request);
-        return childOutput;
-      },
-    ).find((tool) => tool.name === "praefectus_execute")!;
+    const execute = tools({}, async (request) => {
+      calls.push(request);
+      return childOutput;
+    }).find((tool) => tool.name === "praefectus_execute")!;
     const request = setValueRequest("é".repeat(8192));
     const output = await execute.execute("call-1", request);
     expect(calls).toEqual([request]);
@@ -1010,7 +1011,7 @@ describe("Praefectus OpenClaw tools", () => {
   });
 
   test("returns a stable error when no host executor is configured", async () => {
-    const registered = tools({}, async () => ({ ok: true }));
+    const registered = tools({});
     const execute = registered.find(
       (tool) => tool.name === "praefectus_execute",
     )!;

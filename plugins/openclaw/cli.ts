@@ -5,22 +5,17 @@ const COMMAND_TIMEOUT_MS = 30_000;
 const EXIT_DRAIN_TIMEOUT_MS = 100;
 
 export type PraefectusOptions = {
-  command?: string;
-  ledger?: string;
   hostExecutorCommand?: readonly string[];
 };
-
-export type PraefectusCommand = "capabilities" | "status";
 
 export type HostExecutor = (request: unknown) => Promise<unknown>;
 
 function runCommand(
   file: string,
   args: readonly string[],
-  input: Buffer | undefined,
-  failedMessage: string,
-  outputLimitMessage: string,
+  input: Buffer,
 ): Promise<{ code: number | null; output: Buffer }> {
+  const failedMessage = "host executor failed";
   return new Promise((resolve, reject) => {
     const child = spawn(file, args, {
       detached: process.platform !== "win32",
@@ -77,7 +72,7 @@ function runCommand(
     child.stdout.on("data", (chunk: Buffer) => {
       outputBytes += chunk.length;
       if (outputBytes <= MAX_OUTPUT_BYTES) stdout.push(chunk);
-      else finish(new Error(outputLimitMessage));
+      else finish(new Error(failedMessage));
     });
     child.stdout.on("end", () => {
       stdoutEnded = true;
@@ -94,31 +89,6 @@ function runCommand(
     });
     child.stdin.end(input);
   });
-}
-
-export async function runPraefectus(
-  operation: PraefectusCommand,
-  input: unknown,
-  options: PraefectusOptions = {},
-): Promise<unknown> {
-  const args: string[] = [operation];
-  if (options.ledger) args.push("--ledger", options.ledger);
-  if (operation === "status") args.push(String(input));
-  const { code, output } = await runCommand(
-    options.command ?? "praefectus",
-    args,
-    undefined,
-    "praefectus command failed",
-    "praefectus output exceeded limit",
-  );
-  let value: unknown;
-  try {
-    value = JSON.parse(output.toString("utf8"));
-  } catch {
-    throw new Error("praefectus returned invalid JSON");
-  }
-  if (code === 0) return value;
-  throw new Error("praefectus command failed");
 }
 
 export async function runHostExecutor(
@@ -141,13 +111,7 @@ export async function runHostExecutor(
   );
   if (input.length > MAX_OUTPUT_BYTES)
     throw new Error("host executor input exceeded limit");
-  const result = await runCommand(
-    file,
-    args,
-    input,
-    "host executor failed",
-    "host executor failed",
-  );
+  const result = await runCommand(file, args, input);
   if (result.code !== 0) throw new Error("host executor failed");
   try {
     return JSON.parse(result.output.toString("utf8"));

@@ -443,26 +443,7 @@ function redact(
     ) ||
     !isHash(value.display_geometry_hash) ||
     !Array.isArray(value.supported_actions) ||
-    value.supported_actions.length > 12 ||
-    !value.supported_actions.every((action) =>
-      [
-        "invoke",
-        "scroll",
-        "set_value",
-        "select_text",
-        "perform_secondary_action",
-        "click",
-        "drag",
-        "type_text",
-        "press",
-        "paste",
-        "hotkey",
-        "move",
-      ].includes(String(action)),
-    ) ||
-    new Set(value.supported_actions).size !== value.supported_actions.length ||
     !Array.isArray(value.action_capabilities) ||
-    value.action_capabilities.length > 12 ||
     !isObject(value.permissions) ||
     Object.keys(value.permissions).length > 9
   )
@@ -516,7 +497,7 @@ function redact(
           "move",
           "scroll",
           ...(value.platform === "macos"
-            ? ["drag", "select_text", "perform_secondary_action"]
+            ? ["drag", "select_text", "perform_secondary_action", "application"]
             : []),
         ];
   if (
@@ -525,9 +506,10 @@ function redact(
       ([key, allowed]) =>
         allowedPermissions.includes(key) && typeof allowed === "boolean",
     ) ||
-    !supportedActions.every((action) =>
-      allowedActions.includes(String(action)),
-    ) ||
+    supportedActions.length > allowedActions.length ||
+    actionCapabilities.length !== supportedActions.length ||
+    new Set(supportedActions).size !== supportedActions.length ||
+    !supportedActions.every((action) => allowedActions.includes(action)) ||
     !actionCapabilities.every(
       (capability) =>
         isObject(capability) &&
@@ -536,7 +518,8 @@ function redact(
           "delivery_route",
           "background_support",
         ]) &&
-        allowedActions.includes(String(capability.action)) &&
+        typeof capability.action === "string" &&
+        allowedActions.includes(capability.action) &&
         (value.platform === "browser"
           ? capability.delivery_route === "target_addressed" &&
             capability.background_support === "host_isolated_only"
@@ -545,7 +528,7 @@ function redact(
                 "set_value",
                 "select_text",
                 "perform_secondary_action",
-              ].includes(String(capability.action))
+              ].includes(capability.action)
             ? capability.delivery_route === "target_addressed" &&
               capability.background_support === "guarded"
             : capability.action === "scroll" &&
@@ -554,7 +537,9 @@ function redact(
                 value.platform === "windows"
               ? true
               : value.platform === "macos" &&
-                  !["click", "drag", "move"].includes(String(capability.action))
+                  !["application", "click", "drag", "move"].includes(
+                    capability.action,
+                  )
                 ? capability.delivery_route === "per_process_event" &&
                   capability.background_support === "guarded"
                 : capability.delivery_route === "pointer" &&
@@ -567,7 +552,6 @@ function redact(
   );
   if (
     new Set(facts).size !== facts.length ||
-    supportedActions.length !== facts.length ||
     supportedActions.some((action) => !facts.includes(action))
   )
     return { error: { code: "praefectus_error" } };
@@ -581,7 +565,7 @@ function redact(
     action_capabilities: actionCapabilities.filter(
       (capability) =>
         isObject(capability) &&
-        ["invoke", "set_value"].includes(String(capability.action)),
+        (capability.action === "invoke" || capability.action === "set_value"),
     ),
     permissions,
     display_geometry_hash: value.display_geometry_hash,
