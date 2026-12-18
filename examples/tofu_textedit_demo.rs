@@ -4,10 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
 use praefectus::{
-    AckState, Action, ActionRequest, AuthorityGrant, CancellationToken, Ed25519AuthorityVerifier,
-    Effect, Engine, InteractionMode, NativeExecutor, PROTOCOL_VERSION, SafetyClass,
-    SignedAuthority, SurfaceRef, TargetRef, Terminal, VerificationPolicy,
-    canonical_authority_bytes, normalized_action_hash,
+    Action, ActionRequest, AuthorityGrant, CancellationToken, Ed25519AuthorityVerifier, Effect,
+    Engine, InteractionMode, NativeExecutor, PROTOCOL_VERSION, SafetyClass, SignedAuthority,
+    SurfaceRef, TargetRef, Terminal, VerificationPolicy, canonical_authority_bytes,
+    normalized_action_hash,
 };
 use sha2::{Digest, Sha256};
 
@@ -111,11 +111,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The caller owns this one-shot approval; private state never becomes a model parameter.
     let ledger = praefectus::default_ledger_path().with_file_name("tofu-demo-operations.jsonl");
     let engine = Engine::new(executor, ledger, authority);
-    let reports = engine.execute_batch(&[request], &cancellation);
-    let report = reports.into_iter().next().ok_or("no action attempted")??;
-    let verified = matches!(report.acknowledgements.last().map(|ack| &ack.state),
-        Some(AckState::Terminal { terminal }) if matches!(terminal.as_ref(),
-            Terminal::Succeeded { receipt } if receipt.effect == Effect::Verified));
+    let report = engine.execute(&request, &cancellation)?;
+    let verified = matches!(
+        report.terminal(),
+        Some(Terminal::Succeeded { receipt }) if receipt.effect == Effect::Verified
+    );
     println!("{}", serde_json::to_string(&report)?);
     if !verified {
         return Err("demo did not produce a verified success; reconcile before retrying".into());

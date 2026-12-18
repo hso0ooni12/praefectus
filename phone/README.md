@@ -1,0 +1,40 @@
+# Praefectus Phone
+
+`praefectus-phone` provides experimental iPhone observation and input through Apple CoreDevice. It runs in an iOS app or on a computer connected to the paired device. It does not support Android.
+
+```sh
+cargo add praefectus@0.10 praefectus-phone@0.10
+```
+
+Upgrading from 0.9? Remove the `iphone` feature from `praefectus` and replace `praefectus::iphone::` with `praefectus_phone::`. Keep `Engine`, `CancellationToken`, and the signing and protocol types in `praefectus`.
+
+## Observe a paired phone
+
+Follow the [reference host setup](https://github.com/softwarecorporation/praefectus/blob/v0.10.0/native/iphone/README.md) first. The host selects the endpoint and loads the device-pinned pairing record from private storage. Never accept either from the agent. These calls block and own a Tokio runtime. Run them on a dedicated worker thread outside an async runtime.
+
+```rust,no_run
+use praefectus::{CancellationToken, ProtocolError, TargetRef, now_ms};
+use praefectus_phone::{IphoneConfig, IphoneExecutor};
+use std::net::SocketAddr;
+
+fn observe(endpoint: SocketAddr, record: &[u8], cancel: &CancellationToken)
+    -> Result<(IphoneExecutor, TargetRef), ProtocolError>
+{
+    let config = IphoneConfig::computer_assisted(endpoint, record)?;
+    let phone = IphoneExecutor::connect_cancellable(config, cancel, |_| {})?;
+    let screen = phone.observe_screen(cancel, now_ms() + 15_000)?;
+    // Pick coordinates from this frame only. This example sends no input.
+    let target = screen.target(100, 200)?;
+    Ok((phone, target))
+}
+```
+
+On iOS use `IphoneConfig::on_phone(port, record)` with a host-managed loopback VPN. The separate `observe_iphone_over_usb` helper only reads a screenshot from a trusted USB device. It does not enable input.
+
+## Authorize an action
+
+Pass the same executor to `praefectus::Engine::new` with a private ledger and your host verifier. Sign the approved action and target together. See the [signed example](https://github.com/softwarecorporation/praefectus/blob/v0.10.0/examples/signed_execution.rs) for the protocol and the [Rust host](https://github.com/softwarecorporation/praefectus/blob/v0.10.0/native/iphone/src/lib.rs) for phone-specific requests. Inspect `report.terminal()` after execution. Reconcile `outcome_unknown` with the device instead of resending the action.
+
+The executor checks pixels by default. `allow_dynamic_input()` can send taps or text to a different control if focus or content changes. Longer text, unsupported characters and a trailing Return can replace the clipboard. Keep pairing records, screenshots and typed text out of logs.
+
+ISC. The adapted RemotePairing client retains its [MIT notice](https://github.com/softwarecorporation/praefectus/blob/v0.10.0/phone/src/iphone_transport/LICENSE.txt).

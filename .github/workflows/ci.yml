@@ -43,12 +43,12 @@ jobs:
           "TMP=$privateState" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - run: cargo test --locked --workspace --all-features
       - if: matrix.os == 'macos-latest'
-        run: cargo test --locked --features iphone --lib apple_pairing_framework_interoperability -- --ignored
+        run: cargo test --locked -p praefectus-phone --lib apple_pairing_framework_interoperability -- --ignored
       - run: cargo check --locked --workspace --all-targets --all-features
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
-      - run: cargo package --locked
+      - run: cargo package --locked -p praefectus -p praefectus-phone
         if: matrix.os == 'ubuntu-latest'
 
   iphone:
@@ -73,8 +73,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.89.0 --profile minimal --component clippy
-      - run: cargo +1.89.0 clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo +1.89.0 check --locked --all-targets --all-features
+      - run: cargo +1.89.0 clippy --locked -p praefectus -p praefectus-phone --all-targets --all-features -- -D warnings
+      - run: cargo +1.89.0 check --locked -p praefectus -p praefectus-phone --all-targets --all-features
 
   integrations:
     name: Plugins

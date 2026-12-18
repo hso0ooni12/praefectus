@@ -1,5 +1,5 @@
 //! Explicit one-time USB setup. Never run against a device without its owner's approval.
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .mode(0o600)
         .open(&args[2])?;
     eprintln!("Pairing the selected USB device. Approve its Trust prompt if shown.");
-    let result = praefectus::iphone::pair_iphone_over_usb(udid);
+    let result = praefectus_phone::pair_iphone_over_usb(udid);
     match result {
         Ok(bytes) => {
             output.write_all(&bytes)?;
@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(any(not(unix), target_os = "ios"))]
+#[cfg(any(not(unix), any(target_os = "ios", target_os = "visionos")))]
 fn main() {
     eprintln!("One-time USB setup requires a trusted macOS or Linux host.");
     std::process::exit(2);

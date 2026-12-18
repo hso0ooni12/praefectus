@@ -4,11 +4,11 @@ use std::process::ExitCode;
 
 use ed25519_dalek::{Signer, SigningKey};
 use praefectus::{
-    AckState, Action, ActionRequest, AuthorityGrant, CancellationToken, DenyAuthority,
+    Action, ActionRequest, AuthorityGrant, CancellationToken, DenyAuthority,
     Ed25519AuthorityVerifier, Engine, InteractionMode, NativeExecutor, PROTOCOL_VERSION,
     SafetyClass, SignedAuthority, SurfaceRef, TargetRef, Terminal, VerificationPolicy,
     canonical_authority_bytes, default_ledger_path, global_input_allowance, normalized_action_hash,
-    persist_no_yolo, semantic::SemanticObservation,
+    now_ms, persist_no_yolo, semantic::SemanticObservation,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -281,8 +281,7 @@ fn execute_input<E: praefectus::Executor + 'static>(
     let report = Engine::new(executor, ledger, authority)
         .execute(&request, &CancellationToken::default())
         .map_err(|error| protocol("protocol_error", error))?;
-    let succeeded = matches!(report.acknowledgements.last().map(|ack| &ack.state),
-        Some(AckState::Terminal { terminal }) if matches!(terminal.as_ref(), Terminal::Succeeded { .. }));
+    let succeeded = matches!(report.terminal(), Some(Terminal::Succeeded { .. }));
     let report = serialize(report)?;
     if succeeded {
         Ok((report, 0))
@@ -427,13 +426,6 @@ fn run_allow_global_input(positional: Vec<&str>) -> Result<(serde_json::Value, u
             "allow-global-input accepts no arguments, allow, deny, or --no-yolo",
         )),
     }
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
 }
 
 fn serialize(value: impl Serialize) -> Result<serde_json::Value, CliError> {

@@ -1236,46 +1236,27 @@ dependencies = [
 
 [[package]]
 name = "praefectus"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "accessibility-sys",
- "aes",
- "base64 0.22.1",
- "cbc",
- "chacha20poly1305",
  "core-foundation",
  "core-graphics",
  "ed25519-dalek",
  "foreign-types",
  "getrandom 0.4.3",
  "hex",
- "hkdf",
- "hmac",
- "idevice",
- "idevice-srp",
  "libc",
  "phf",
- "plist",
- "plist-macro",
- "png",
- "rand 0.10.3",
  "rustix",
  "screencapturekit",
  "serde",
  "serde_json",
- "sha1 0.10.7",
  "sha2 0.10.9",
- "siphasher",
- "subtle",
  "tempfile",
  "thiserror",
- "tokio",
- "tracing",
  "tungstenite",
- "uuid",
  "windows",
  "x11rb",
- "x25519-dalek",
  "zbus",
 ]
 
@@ -1286,11 +1267,45 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "praefectus",
+ "praefectus-phone",
  "serde",
  "serde_json",
  "uniffi_core",
  "uniffi_macros",
  "uuid",
+]
+
+[[package]]
+name = "praefectus-phone"
+version = "0.10.0"
+dependencies = [
+ "aes",
+ "base64 0.22.1",
+ "cbc",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "hkdf",
+ "hmac",
+ "idevice",
+ "idevice-srp",
+ "libc",
+ "plist",
+ "plist-macro",
+ "png",
+ "praefectus",
+ "rand 0.10.3",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "siphasher",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+ "x25519-dalek",
 ]
 
 [[package]]

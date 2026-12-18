@@ -7,13 +7,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::VerifyingKey;
-use praefectus::iphone::{
-    DeveloperImage, IphoneConfig, IphoneExecutor, IphonePairing, PairingUpdate,
-};
 use praefectus::{
     Action, ActionRequest, AuthorityGrant, CancellationToken, Ed25519AuthorityVerifier, Engine,
     Executor, InteractionMode, PROTOCOL_VERSION, SafetyClass, SignedAuthority, TargetRef,
     VerificationPolicy, canonical_authority_bytes, normalized_action_hash,
+};
+use praefectus_phone::{
+    DeveloperImage, IphoneConfig, IphoneExecutor, IphonePairing, PairingUpdate,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -453,7 +453,7 @@ mod tests {
     static OPERATION_STATE: Mutex<()> = Mutex::new(());
 
     fn pairing_fixture() -> String {
-        use praefectus::iphone_transport::{PeerIdentity, RpPairingFile};
+        use praefectus_phone::iphone_transport::{PeerIdentity, RpPairingFile};
         let mut record = RpPairingFile::generate("config-test");
         record.peer_identity = Some(PeerIdentity {
             identifier: b"usb-pinned-device".to_vec(),
@@ -520,7 +520,8 @@ mod tests {
         }
         assert_eq!(validate_pairing("not a plist")["ok"], false);
         let record =
-            praefectus::iphone_transport::RpPairingFile::from_bytes(fixture.as_bytes()).unwrap();
+            praefectus_phone::iphone_transport::RpPairingFile::from_bytes(fixture.as_bytes())
+                .unwrap();
         let mut mismatched = record.clone();
         mismatched.e_public_key = SigningKey::from_bytes(&[42; 32]).verifying_key();
         let mut self_peer = record.clone();

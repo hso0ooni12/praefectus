@@ -194,7 +194,7 @@ async fn capture_link(stream: &mut Wire) -> Result<Vec<u8>, ProtocolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::now_ms;
+    use praefectus::now_ms;
 
     #[test]
     fn decode_cancellation_and_expiry_do_not_join_cpu_work() {

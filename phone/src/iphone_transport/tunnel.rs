@@ -2,7 +2,7 @@
 //! TLS-PSK tunnel connect helpers for remote pairing.
 //!
 //! These functions combine TLS-PSK handshake + CDTunnel handshake into a single call.
-//! The CDTunnel protocol itself lives in [`crate::tunnel`].
+//! The CDTunnel protocol itself lives in `idevice::tunnel`.
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tracing::debug;

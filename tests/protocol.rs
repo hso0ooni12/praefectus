@@ -894,7 +894,11 @@ fn cancellation_after_dispatch_is_outcome_unknown() {
         .execute(&request("cancel-after-dispatch"), &cancellation)
         .expect("typed result");
 
-    assert!(matches!(terminal(&report), Terminal::OutcomeUnknown { .. }));
+    assert!(matches!(
+        terminal(&report),
+        Terminal::OutcomeUnknown { receipt, .. }
+            if receipt.delivery_route == DeliveryRoute::TargetAddressed
+    ));
 }
 
 #[test]

@@ -40,7 +40,7 @@ pub struct RpPairingSocket<R: ReadWrite> {
     ///
     /// The host (the side that connects to a device and initiates pairing) sends
     /// `"host"`. The responder side - a "pairable host" that a device connects to
-    /// and pairs *into* (see [`crate::remote_pairing::PairableHost`]) - sends
+    /// and pairs *into* (see `idevice::remote_pairing::PairableHost`) - sends
     /// `"device"`, because in rppairing terms it plays the accessory/responder role.
     originated_by: &'static str,
 }
@@ -57,7 +57,7 @@ impl<R: ReadWrite> RpPairingSocket<R> {
     /// Creates a socket for the responder side (sends `originatedBy: "device"`).
     ///
     /// Use this when accepting a device-initiated pairing with
-    /// [`crate::remote_pairing::PairableHost`].
+    /// `idevice::remote_pairing::PairableHost`.
     pub fn new_device(socket: R) -> Self {
         Self {
             inner: socket,

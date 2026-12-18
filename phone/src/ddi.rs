@@ -108,7 +108,7 @@ pub(super) async fn install(
 }
 
 // Adapted from jkcoxson/idevice cryptexd.rs (MIT, © 2026 Jackson Coxson;
-// see ../iphone_transport/LICENSE.txt). 0.1.68 sends nonce persistence for both fields.
+// see iphone_transport/LICENSE.txt). 0.1.68 sends nonce persistence for both fields.
 fn install_args(properties: XpcDict, transfers: &[(&str, &[u8])]) -> XpcDict {
     let mut args = XpcDict::from([
         ("auth".into(), Xpc::UInt64(0)),

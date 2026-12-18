@@ -11,7 +11,8 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 uniffi = { package = "uniffi_core", version = "=0.32.1" }
 uniffi_macros = "=0.32.1"
-praefectus = { path = "../..", features = ["iphone"] }
+praefectus = { path = "../.." }
+praefectus-phone = { path = "../../phone" }
 ed25519-dalek = "3"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }

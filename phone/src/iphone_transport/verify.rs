@@ -470,10 +470,7 @@ mod tests {
         assert!(
             Command::new("clang")
                 .args(["-fobjc-arc", "-framework", "Foundation"])
-                .arg(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/native/iphone/ApplePairingPeer.m"
-                ))
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/ApplePairingPeer.m"))
                 .arg("-o")
                 .arg(&binary)
                 .status()

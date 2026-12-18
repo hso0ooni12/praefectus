@@ -1,7 +1,8 @@
-//! Experimental Apple CoreDevice executor. Pairing and authority belong to the host.
-//!
-//! This client runs inside an iOS host as well as on a computer. On iOS a VPN
-//! must route 10.7.0.1 back to the phone. No desktop relay is involved in that mode.
+#![doc = include_str!("../README.md")]
+
+#[doc(hidden)]
+pub mod iphone_transport;
+
 use std::future::Future;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -43,7 +44,7 @@ mod video;
 #[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
 pub use usb::observe_iphone_over_usb;
 
-use crate::{
+use praefectus::{
     Action, ActionCapability, ApplicationOperation, BackgroundSupport, CancellationToken,
     Capabilities, CoordinateObservation, DeliveryRoute, Direction, DispatchError, DispatchReceipt,
     DisplayGeometry, EffectKnowledge, Evidence, Executor, FailureCode, MouseButton, NativePoint,

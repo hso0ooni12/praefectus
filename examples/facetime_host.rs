@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
 use praefectus::{
-    AckState, Action, ActionRequest, ApplicationOperation, AuthorityGrant, CancellationToken,
+    Action, ActionRequest, ApplicationOperation, AuthorityGrant, CancellationToken,
     Ed25519AuthorityVerifier, Engine, Executor, InteractionMode, NativeExecutor, PROTOCOL_VERSION,
     SafetyClass, SignedAuthority, SurfaceRef, TargetRef, Terminal, VerificationPolicy,
     canonical_authority_bytes, normalized_action_hash,
@@ -282,10 +282,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let report = engine.execute(&request, &cancellation)?;
     println!("{}", serde_json::json!({"kind":"report", "report":report}));
-    if !matches!(
-        report.acknowledgements.last().map(|ack| &ack.state),
-        Some(AckState::Terminal { terminal }) if matches!(terminal.as_ref(), Terminal::Succeeded { .. })
-    ) {
+    if !matches!(report.terminal(), Some(Terminal::Succeeded { .. })) {
         return Err(
             "action did not succeed; stop and reconcile, do not automatically retry".into(),
         );

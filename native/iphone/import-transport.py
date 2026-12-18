@@ -12,13 +12,14 @@ import subprocess
 source = Path(sys.argv[1])
 assert hashlib.sha256(source.read_bytes()).hexdigest() == "f5d7799c8497cef60ddfd38f7d92e267b9fa5d0b18e7691d31041453007400ca"
 archive = tarfile.open(source)
-destination = Path(__file__).resolve().parents[2] / "src/iphone_transport"
+destination = Path(__file__).resolve().parents[2] / "phone/src/iphone_transport"
 destination.mkdir(exist_ok=True)
 files = ["mod.rs", "errors.rs", "opack.rs", "peer_device.rs", "rp_pairing_file.rs", "socket.rs", "tls_psk.rs", "tlv.rs", "tunnel.rs"]
 for name in files:
     relative = f"idevice-0.1.68/src/remote_pairing/{name}"
     raw = archive.extractfile(relative).read()
     text = raw.decode()
+    text = text.replace("[`crate::tunnel`]", "`idevice::tunnel`").replace("[`crate::remote_pairing::PairableHost`]", "`idevice::remote_pairing::PairableHost`")
     text = text.replace("use crate::", "use idevice::").replace("pub use crate::", "pub use idevice::")
     text = text.replace("crate::plist!", "plist_macro::plist!").replace("crate::xpc!", "idevice::xpc!")
     text = text.replace("remote_pairing::RPPAIRING_MAGIC, ", "")
@@ -41,6 +42,6 @@ for name in files:
 
 subprocess.run(["rustfmt", "--edition", "2024", *[str(destination / name) for name in files]], check=True)
 subprocess.run(
-    ["git", "apply", str(Path(__file__).with_name("transport-hardening.patch").resolve())],
-    cwd=destination.parents[1], check=True,
+    ["git", "apply", "--directory=phone", str(Path(__file__).with_name("transport-hardening.patch").resolve())],
+    cwd=destination.parents[2], check=True,
 )

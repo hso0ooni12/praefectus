@@ -1,7 +1,8 @@
 //! One legacy USB observation through the real library; metadata only, no image output.
-#[cfg(all(unix, not(target_os = "ios")))]
+#[cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use praefectus::{CancellationToken, iphone::observe_iphone_over_usb};
+    use praefectus::CancellationToken;
+    use praefectus_phone::observe_iphone_over_usb;
     use std::io::Cursor;
     use std::time::{SystemTime, UNIX_EPOCH};
     let args: Vec<_> = std::env::args_os().collect();
@@ -34,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(any(not(unix), target_os = "ios"))]
+#[cfg(any(not(unix), any(target_os = "ios", target_os = "visionos")))]
 fn main() {
     eprintln!("USB-assisted observation requires a trusted macOS or Linux host.");
     std::process::exit(2);

@@ -2,6 +2,14 @@
 
 Praefectus is a Rust library and JSON CLI for inspecting desktop controls and acting on them. A fenced action binds the request to a recent observation. Praefectus checks that the target still matches before dispatch.
 
+| Target | Install | Executor |
+| --- | --- | --- |
+| macOS, Linux, Windows | `cargo add praefectus@0.10` | `praefectus::NativeExecutor` |
+| Loopback browser | `cargo add praefectus@0.10` | `praefectus::cdp::CdpExecutor` |
+| iPhone (experimental) | `cargo add praefectus@0.10 praefectus-phone@0.10` | `praefectus_phone::IphoneExecutor` |
+
+Moving from 0.9? Replace the `iphone` feature and `praefectus::iphone` imports with [praefectus-phone](https://docs.rs/praefectus-phone/). It enables `phone-protocol` automatically. Desktop builds no longer include the phone transport, even with all features enabled.
+
 Use the CLI to inspect your setup. For host-authorized execution, use the [Rust library](https://docs.rs/praefectus/latest/praefectus/) with your own `Ed25519AuthorityVerifier`. The CLI signs its own requests and cannot enforce independent host approval.
 
 ## Install the CLI and check capabilities
@@ -13,20 +21,25 @@ cargo install --locked praefectus
 praefectus capabilities
 ```
 
-Look for `"ok":true` and check `data.permissions` and `data.supported_actions`. In this checkout, the CLI lists only element actions. The library reports the full backend capabilities. Availability still depends on the target.
+Look for `"ok":true` and check `data.permissions` and `data.supported_actions`. The CLI lists only element actions. The library reports the full backend capabilities. Availability still depends on the target.
 
 ## Try the Rust library
 
-In your Rust project, run `cargo add praefectus`. Version 0.9.1 accepts `VerifyingKey` values from `ed25519-dalek` 2 and 3. For an empty keyring, use `Ed25519AuthorityVerifier::default()` instead of `new([])` because Rust needs a key type to infer the latter.
+In your Rust project, run `cargo add praefectus`. The verifier accepts `VerifyingKey` values from `ed25519-dalek` 2 and 3. For an empty keyring, use `Ed25519AuthorityVerifier::default()` instead of `new([])` because Rust needs a key type to infer the latter.
 
-`cargo install` and `cargo add` above use crates.io. Unlike the tagged `v0.9.1` CLI, this checkout rejects `click` and `move` at the command boundary. To try this checkout, run from the repository root:
+The tag-only CLI rejects `click` and `move` before signing. Run these examples from the repository root:
 
 ```sh
 cargo run --locked -- capabilities
 cargo run --locked --example capabilities
+cargo run --locked --example signed_execution
 ```
 
 The [library example](examples/capabilities.rs) constructs an `Engine` with `NativeExecutor` and `DenyAuthority`, which cannot authorize actions. It prints the capabilities and ends with `status=none` because its temporary ledger has no matching operation.
+
+The [signed example](examples/signed_execution.rs) runs without a desktop or phone. It signs a one-row scroll, verifies the change in memory and looks up the result by operation ID. In a real host, derive the target from the current observation with `observation.target(tag)` instead of using the example's test identifiers. Only the host chooses the issuer, key, permissions and deadline.
+
+`Ok(report)` means the engine returned a report. Check `report.terminal()` for the outcome and `receipt.effect` for verification. A changed snapshot alone cannot verify an action. If the outcome is unknown, check the actual state before deciding what to do next. Never automatically repeat the input.
 
 ## Trust model
 
@@ -119,7 +132,7 @@ Protocol v2 accepts native coordinate targets only from a current `NativeExecuto
 - Cached element targets are rejected when their live process, process generation, window, display, provenance, observation generation, or element fingerprint is stale.
 - Cancellation and deadlines are checked before every effect and between repeated or chunked operations.
 - Receipts contain hashes and backend metadata, not screenshot or action content.
-- A successful `click` with `VerificationPolicy::None` reports `executed_unverified`. The native executor supports clicks where advertised. CDP does not.
+- Native coordinate clicks can return `outcome_unknown` even without requested verification. CDP does not support clicks.
 - `set_value` requires `VerificationPolicy::TargetValueHash` matching the requested value, then compares only the post-action value hash on the same fenced target.
 - Requested verification that cannot prove the expected result terminates as `outcome_unknown`, never success, and is not retry-safe.
 
@@ -135,28 +148,16 @@ All optional features are off by default. On macOS, coordinate targets require t
 
 The macOS-only `skylight` feature tries the undocumented `SLEventPostToPid` before the public per-process delivery path and falls back to it when the symbol is absent. It changes no reported route, capability, or guarantee.
 
-The experimental `iphone` feature contains a library-only CoreDevice executor and an [iPhone reference host](https://github.com/softwarecorporation/praefectus/blob/main/native/iphone/README.md). RemotePairing verifies the device's identity against credentials exported through explicitly selected, trusted physical USB setup. Old host-only records are rejected and must be re-exported with `cargo run --locked --features iphone --example iphone_pair -- OWNED_USB_DEVICE_UDID NEW_OUTPUT_PLIST`. Setup requires preexisting lockdown trust and has no network fallback. The public setup PIN `000000` is not authentication; local USB is the setup trust boundary.
-
-On a Mac satellite, setup and verify passed against the installed native Apple `CUPairingSession`, including comparison of the derived `ServerEncrypt-main` key. The portable authenticated RPC/adversarial test passed all nine cases. This establishes macOS pairing interoperability, not actual iPhone CoreDevice compatibility. The native test adapter is test-only and is not shipped on the phone.
-
-The owner-selected iPhone 13 on iOS 16.3.1 returned a 1170×2532 PNG through the actual `iphone::observe_iphone_over_usb` library API. The metadata-only `iphone_observe_usb` example independently decoded the image and verified dimensions and coordinate bounds without saving or printing image contents. In separate USB service probes, the RemotePairing handshake reported `allowsIncomingTunnelConnections=false`, and CoreDeviceProxy returned `Invalid service`. These observations do not establish a universal iOS limitation. USB observation requires a connected computer and supplies no input backend.
-
-On a separate physical iPhone, an on-device host used CoreDevice to capture the screen, activate a UIKit button and type into a focused field. The executor checks pixels by default. Hosts that opt into `IphoneConfig::allow_dynamic_input()` accept that taps and text can reach a different control if the screen or focus changes.
-
-With native input, `type_text` sends up to 128 ASCII letters, digits, spaces, periods, hyphens or slashes directly without changing the clipboard. Direct typing assumes a US keyboard layout. Longer text, other characters or a trailing Return require the pasteboard service and replace the clipboard. Set `clear` to false and omit `delay_ms` for both paths.
-
-The reference host signs each action within a 15-minute session and offers optional per-action confirmation. Device-service code is MIT-licensed, the library remains ISC, and no AGPL code is included. The vulnerable RSA path is removed without an advisory exception. This feature adds no phone CLI command and no XCTest fallback. See the reference host documentation for credential metadata, setup instructions, and remaining device-validation blockers.
-
 ## Development
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-cargo check --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo check --workspace --all-targets --all-features
 cargo build --release
 cargo run --example capabilities
-cargo package
+cargo package --locked -p praefectus -p praefectus-phone
 ```
 
 ## License

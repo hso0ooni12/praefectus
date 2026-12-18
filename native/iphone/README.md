@@ -65,13 +65,13 @@ To check host authorization and authenticated pairing without a device, run:
 
 ```sh
 cargo test --locked -p praefectus-iphone-host --lib
-cargo test --locked --features iphone --lib authenticated_rpc_and_adversarial_handshakes
+cargo test --locked -p praefectus-phone --lib authenticated_rpc_and_adversarial_handshakes
 ```
 
-On macOS, this optional test uses [a test-only adapter](ApplePairingPeer.m) and Apple's private CoreUtils framework. It checks setup, verification, and session-key agreement with `CUPairingSession`, not the iPhone pairing service.
+On macOS, this optional test uses [a test-only adapter](../../phone/ApplePairingPeer.m) and Apple's private CoreUtils framework. It checks setup, verification, and session-key agreement with `CUPairingSession`, not the iPhone pairing service.
 
 ```sh
-cargo test --locked --features iphone --lib apple_pairing_framework_interoperability -- --ignored
+cargo test --locked -p praefectus-phone --lib apple_pairing_framework_interoperability -- --ignored
 ```
 
 ## Prepare a physical iPhone
@@ -101,10 +101,10 @@ Use only a phone you own or have permission to test. Before installing, check th
 The public setup PIN does not authenticate the device. Setup relies on the trusted computer, its USB service, and the physical USB connection. There is no network setup fallback.
 
 1. Unlock the phone and connect it by USB to the trusted computer. Verify the phone's unique device identifier (UDID) in your developer tools.
-2. On that computer, replace `OWNED_USB_DEVICE_UDID` with the exact UDID and `NEW_OUTPUT_PLIST` with a new private file path. The [pairing helper](../../examples/iphone_pair.rs) creates a credential file with mode `0600`. Approve a trust prompt only for the intended computer.
+2. On that computer, replace `OWNED_USB_DEVICE_UDID` with the exact UDID and `NEW_OUTPUT_PLIST` with a new private file path. The [pairing helper](../../phone/examples/iphone_pair.rs) creates a credential file with mode `0600`. Approve a trust prompt only for the intended computer.
 
 	```sh
-	cargo run --locked --features iphone --example iphone_pair -- OWNED_USB_DEVICE_UDID NEW_OUTPUT_PLIST
+	cargo run --locked -p praefectus-phone --example iphone_pair -- OWNED_USB_DEVICE_UDID NEW_OUTPUT_PLIST
 	```
 
 3. Transfer the file securely to the phone. Tap **Import pairing plist** and select the file. After the app confirms storage, remove exported copies.
@@ -148,13 +148,13 @@ Before relying on the app, verify USB setup, same-phone authentication and routi
 On a trusted Mac or Linux computer with the authorized phone connected by USB and existing lockdown trust, replace `OWNED_USB_DEVICE_UDID` with its exact UDID:
 
 ```sh
-cargo run --locked --features iphone --example iphone_observe_usb -- OWNED_USB_DEVICE_UDID
+cargo run --locked -p praefectus-phone --example iphone_observe_usb -- OWNED_USB_DEVICE_UDID
 ```
 
-The [example](../../examples/iphone_observe_usb.rs) requests one screenshot through `screenshotr`, decodes it in memory, and prints metadata only. Look for `ok`, `decoded_pixels_verified`, and `bounds_verified` set to `true`. This passed once on an iPhone 13 running iOS 16.3.1 at 1170 × 2532 pixels. That phone's USB pairing handshake did not advertise incoming tunnels. Neither result establishes compatibility with other phones. USB observation provides no input, no target for CoreDevice actions, and no automatic fallback.
+The [example](../../phone/examples/iphone_observe_usb.rs) requests one screenshot through `screenshotr`, decodes it in memory, and prints metadata only. Look for `ok`, `decoded_pixels_verified`, and `bounds_verified` set to `true`. This passed once on an iPhone 13 running iOS 16.3.1 at 1170 × 2532 pixels. That phone's USB pairing handshake did not advertise incoming tunnels. Neither result establishes compatibility with other phones. USB observation provides no input, no target for CoreDevice actions, and no automatic fallback.
 
 ## Source and licenses
 
-The [Swift app](App.swift) and [Rust host](src/lib.rs) use the optional [`iphone` library feature](../../src/iphone.rs), not the desktop CLI. Praefectus remains [ISC](../../LICENSE). Device services use MIT-licensed [idevice 0.1.68](https://crates.io/crates/idevice/0.1.68). See the adapted [RemotePairing client](../../src/iphone_transport/README.md), its [MIT notice](../../src/iphone_transport/LICENSE.txt), and the [import script](import-transport.py).
+The [Swift app](App.swift) and [Rust host](src/lib.rs) use the [`praefectus-phone` crate](../../phone), not the desktop CLI. Praefectus remains [ISC](../../LICENSE). Device services use MIT-licensed [idevice 0.1.68](https://crates.io/crates/idevice/0.1.68). See the adapted [RemotePairing client](../../phone/src/iphone_transport/README.md), its [MIT notice](../../phone/src/iphone_transport/LICENSE.txt), and the [import script](import-transport.py).
 
 Interoperability research reviewed [Poki at `7725461`](https://github.com/JosssphZhou/poki/tree/77254611596335464927258f62c7641b95ef2d02), licensed AGPL-3.0-only. Unlike Poki's built-in loopback and default in-process XCTest controller, this app requires an external VPN and uses CoreDevice. No Poki source, assets, or patches are included. See [Acknowledgements](../../ACKNOWLEDGEMENTS.md).

@@ -1,3 +1,10 @@
+//! Desktop and browser execution for host-authorized agents.
+//!
+//! Start with [`NativeExecutor`] or [`cdp::CdpExecutor`]. Pass the executor, a private
+//! ledger path and a host-pinned [`Ed25519AuthorityVerifier`] to [`Engine::new`].
+//! Inspect [`ExecuteReport::terminal`] even when [`Engine::execute`] returns `Ok`.
+//! See the [signed example](https://github.com/softwarecorporation/praefectus/blob/v0.10.0/examples/signed_execution.rs)
+//! or use [praefectus-phone](https://docs.rs/praefectus-phone/) for iPhone input.
 #![allow(clippy::collapsible_if, clippy::needless_return)]
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -19,11 +26,6 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub mod cdp;
-#[cfg(feature = "iphone")]
-pub mod iphone;
-#[cfg(feature = "iphone")]
-#[doc(hidden)]
-pub mod iphone_transport;
 #[cfg(target_os = "linux")]
 mod linux_atspi;
 #[cfg(target_os = "linux")]
@@ -552,9 +554,14 @@ pub enum Direction {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum VerificationPolicy {
     None,
+    /// A changed frame alone cannot verify an effect. Expect an unknown outcome.
     SnapshotChanged,
-    TargetState { expected: Value },
-    TargetValueHash { sha256: String },
+    TargetState {
+        expected: Value,
+    },
+    TargetValueHash {
+        sha256: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -649,6 +656,16 @@ pub struct Evidence {
 #[serde(deny_unknown_fields)]
 pub struct ExecuteReport {
     pub acknowledgements: Vec<ActionAck>,
+}
+
+impl ExecuteReport {
+    /// Returns the terminal outcome if the final acknowledgement is terminal.
+    pub fn terminal(&self) -> Option<&Terminal> {
+        match &self.acknowledgements.last()?.state {
+            AckState::Terminal { terminal } => Some(terminal),
+            AckState::Accepted | AckState::Executing => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -756,7 +773,7 @@ struct MacSurfaceRecord {
 #[derive(Clone, Debug)]
 pub enum ResolvedTarget {
     Point(NativePoint),
-    #[cfg(feature = "iphone")]
+    #[cfg(feature = "phone-protocol")]
     IphoneCoordinates(TargetRef),
     Element(Box<NativeElement>),
     Semantic(semantic::SemanticTargetRef),
@@ -4370,7 +4387,8 @@ impl CancellationToken {
     }
 }
 
-fn check_protocol_boundary(
+/// Reject cancelled or expired work before an executor starts an observation.
+pub fn check_protocol_boundary(
     cancellation: &CancellationToken,
     deadline_at_ms: i64,
 ) -> Result<(), ProtocolError> {
@@ -4482,11 +4500,10 @@ impl<E: Executor> Engine<E> {
                 let mut receipt = empty_receipt(
                     request,
                     &action_hash,
-                    Effect::Unknown,
+                    delivery_route.unwrap_or(DeliveryRoute::Unknown),
                     session_isolation.unwrap_or(SessionIsolation::Unknown),
                 );
                 receipt.action_name = action_name.unwrap_or_else(|| "unknown".to_string());
-                receipt.delivery_route = delivery_route.unwrap_or(DeliveryRoute::Unknown);
                 receipt.interaction_mode = interaction_mode.unwrap_or(InteractionMode::Unknown);
                 let terminal = match self.outcomes.begin(&outcome_key)? {
                     LedgerDecision::Recorded(terminal) => terminal,
@@ -4510,8 +4527,12 @@ impl<E: Executor> Engine<E> {
             LedgerDecision::Dispatch => None,
             LedgerDecision::Recorded(terminal) => Some(terminal),
             LedgerDecision::Interrupted => {
-                let receipt =
-                    empty_receipt(request, &action_hash, Effect::Unknown, session_isolation);
+                let receipt = empty_receipt(
+                    request,
+                    &action_hash,
+                    DeliveryRoute::Unknown,
+                    session_isolation,
+                );
                 Some(Terminal::OutcomeUnknown {
                     receipt,
                     message: interrupted_outcome_message(),
@@ -4684,7 +4705,7 @@ impl<E: Executor> Engine<E> {
         let (terminal, effect_may_have_occurred) = match dispatched {
             Ok(dispatch) if cancellation.is_cancelled() || now_ms() >= effect_deadline_at_ms => {
                 let mut receipt =
-                    empty_receipt(request, &action_hash, Effect::Unknown, session_isolation);
+                    empty_receipt(request, &action_hash, delivery_route, session_isolation);
                 receipt.started_at_ms = started_at_ms;
                 receipt.finished_at_ms = now_ms();
                 receipt.before = before.map(|value| value.evidence);
@@ -4783,7 +4804,7 @@ impl<E: Executor> Engine<E> {
             }
             Err(error) if error.effect == EffectKnowledge::Unknown => {
                 let mut receipt =
-                    empty_receipt(request, &action_hash, Effect::Unknown, session_isolation);
+                    empty_receipt(request, &action_hash, delivery_route, session_isolation);
                 receipt.started_at_ms = started_at_ms;
                 receipt.finished_at_ms = now_ms();
                 receipt.before = before.map(|value| value.evidence);
@@ -4873,13 +4894,8 @@ impl<E: Executor> Engine<E> {
         for request in requests {
             let result = self.execute(request, cancellation);
             let verified = matches!(
-                &result,
-                Ok(report) if matches!(
-                    report.acknowledgements.last().map(|ack| &ack.state),
-                    Some(AckState::Terminal { terminal })
-                        if matches!(terminal.as_ref(), Terminal::Succeeded { receipt }
-                            if receipt.effect == Effect::Verified)
-                )
+                result.as_ref().ok().and_then(ExecuteReport::terminal),
+                Some(Terminal::Succeeded { receipt }) if receipt.effect == Effect::Verified
             );
             results.push(result);
             if !verified {
@@ -4932,7 +4948,7 @@ impl<E: Executor> Engine<E> {
 
 impl Capabilities {
     fn is_iphone(&self) -> bool {
-        cfg!(feature = "iphone")
+        cfg!(feature = "phone-protocol")
             && self.platform == "ios"
             && self.backend == "praefectus-iphone-coredevice"
     }
@@ -6409,7 +6425,7 @@ impl NativeExecutor {
         }
         match target {
             Some(ResolvedTarget::Point(_)) | None => {}
-            #[cfg(feature = "iphone")]
+            #[cfg(feature = "phone-protocol")]
             Some(ResolvedTarget::IphoneCoordinates(_)) => {
                 return Err(no_effect("foreign executor target"));
             }
@@ -6467,7 +6483,7 @@ impl NativeExecutor {
         }
         let native_target = || match target {
             Some(ResolvedTarget::Point(point)) => Ok(Target::Point(point.clone())),
-            #[cfg(feature = "iphone")]
+            #[cfg(feature = "phone-protocol")]
             Some(ResolvedTarget::IphoneCoordinates(_)) => Err(no_effect("foreign executor target")),
             Some(ResolvedTarget::Element(element)) => Ok(Target::Element(element.clone())),
             Some(ResolvedTarget::Semantic(_)) => Err(no_effect("semantic target was not routed")),
@@ -7282,7 +7298,7 @@ fn validate_request(request: &ActionRequest) -> Result<(), ProtocolError> {
                 | Action::TypeText { .. }
                 | Action::Paste { .. }
         )
-        && !(cfg!(feature = "iphone")
+        && !(cfg!(feature = "phone-protocol")
             && matches!(&request.action, Action::Hotkey { keys } if keys == &["command", "l"]))
     {
         return Err(ProtocolError::InvalidRequest(
@@ -8258,7 +8274,7 @@ fn restrict_directory(_path: &Path) -> Result<(), ProtocolError> {
 fn empty_receipt(
     request: &ActionRequest,
     action_hash: &str,
-    effect: Effect,
+    delivery_route: DeliveryRoute,
     session_isolation: SessionIsolation,
 ) -> Receipt {
     Receipt {
@@ -8269,14 +8285,14 @@ fn empty_receipt(
         finished_at_ms: now_ms(),
         backend: "unknown".to_string(),
         fallback_chain: Vec::new(),
-        delivery_route: request_delivery_route(&request.action, &request.target),
+        delivery_route,
         session_isolation,
         interaction_mode: request.interaction_mode,
         context_preservation: recovered_context_preservation(
             request.interaction_mode,
             session_isolation,
         ),
-        effect,
+        effect: Effect::Unknown,
         before: None,
         after: None,
         warnings: Vec::new(),
@@ -8338,7 +8354,8 @@ pub fn canonical_authority_bytes(grant: &AuthorityGrant) -> Result<Vec<u8>, Prot
     canonical_json_bytes(grant)
 }
 
-pub(crate) fn hash_serializable(value: &impl Serialize) -> Result<String, ProtocolError> {
+/// SHA-256 of the protocol's canonical JSON, encoded as lowercase hex.
+pub fn hash_serializable(value: &impl Serialize) -> Result<String, ProtocolError> {
     Ok(hash_bytes(&canonical_json_bytes(value)?))
 }
 
@@ -8363,11 +8380,13 @@ fn canonicalize_json(value: &mut Value) {
     }
 }
 
-fn hash_bytes(bytes: &[u8]) -> String {
+/// SHA-256 of raw evidence bytes, encoded as lowercase hex.
+pub fn hash_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn now_ms() -> i64 {
+/// Unix time in milliseconds, for protocol deadlines and timestamps.
+pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
@@ -9256,7 +9275,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "iphone")]
+    #[cfg(feature = "phone-protocol")]
     mod iphone_execution {
         use super::mock_action_request;
         use crate::*;

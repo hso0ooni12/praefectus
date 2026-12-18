@@ -2291,7 +2291,7 @@ index ebe61fa..beb6cde 100644
 +++ b/src/iphone_transport/tunnel.rs
 @@ -4,6 +4,7 @@
  //! These functions combine TLS-PSK handshake + CDTunnel handshake into a single call.
- //! The CDTunnel protocol itself lives in [`crate::tunnel`].
+ //! The CDTunnel protocol itself lives in `idevice::tunnel`.
 
 +use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
  use tracing::debug;

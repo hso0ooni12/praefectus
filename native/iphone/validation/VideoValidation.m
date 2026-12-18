@@ -1,5 +1,5 @@
 // Standalone macOS test. Inject pixels in place of the HEVC decoder only.
-#import "../../../src/iphone/video.m"
+#import "../../../phone/src/video.m"
 #include <assert.h>
 
 // Four gray levels in top-left, top-right, bottom-left, bottom-right order.

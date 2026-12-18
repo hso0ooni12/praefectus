@@ -1,33 +1,46 @@
 # Praefectus Examples
 
-This directory contains working examples demonstrating Praefectus capabilities.
-
-## Examples
-
-### 1. [capabilities](capabilities.rs)
-Library hello: construct `Engine` with `NativeExecutor` and `DenyAuthority`, print capabilities, and read status for an unknown operation ID.
+## [Signed execution for agent hosts](signed_execution.rs)
 
 ```bash
-cargo run --example capabilities
+cargo run --locked --example signed_execution
 ```
 
-**Demonstrates:**
-- `Engine::new` with a host-selected ledger path
-- `Engine::capabilities` without credentials
-- `Engine::status` for an unknown operation ID (`None` when the ledger has no claim)
-- Why this example cannot dispatch actions (`DenyAuthority` rejects authorization)
+This portable example scrolls an in-memory list by one row. It uses a real
+Ed25519 signature and a temporary ledger, with no desktop, device or network.
+The host signs the normalized action hash as part of the grant. The engine
+verifies the signature and checks the resulting row against the requested state.
+The example checks `report.terminal()` and then confirms the recorded result:
 
-## Quick Start
+```text
+scroll-1: verified, confirmed by status
+```
+
+The demo signs its own request. In production, keep keys and approval decisions
+outside the agent, use targets from fresh observations, and retain the ledger,
+operation ID and action hash across restarts. If a reply is lost, call
+`Engine::status` with the original ID and check the hash. A missing claim,
+nonterminal acknowledgement or `outcome_unknown` is not proof of no effect.
+Stop and reconcile against independent evidence. Never replay an unknown outcome.
+
+## [Capabilities](capabilities.rs)
+
+Inspect native capabilities without a desktop session. `DenyAuthority` prevents
+dispatch. The status lookup returns `None` for an ID with no ledger claim.
 
 ```bash
-cargo run --example capabilities
-cargo run -- capabilities
-cargo run -- surfaces
+cargo run --locked --example capabilities
 ```
 
-`capabilities` needs no desktop session. `surfaces` and `observe` use the native accessibility backend and return `observation_error` (CLI exit `3`) when observation is unavailable.
+## Supervised macOS examples
 
-### Supervised FaceTime host
+### [TextEdit](tofu_textedit_demo.rs)
+
+With `--approved-demo`, this replaces the contents of the disposable document
+`Tofu Praefectus Demo.txt` with a fixed note and verifies the value hash.
+It sends a single request using `Engine::execute`.
+
+### [FaceTime host](facetime_host.rs)
 
 `facetime_host` is an operator-supervised macOS example using an ephemeral,
 self-signed host authority. It is not an independent approval boundary or a
