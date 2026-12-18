@@ -1,4 +1,4 @@
-//! Live observations only. Signed actions still check a fresh CoreDevice screenshot.
+//! Live frames. Strict actions always check a fresh CoreDevice screenshot.
 use idevice::core_device::{HevcDepacketizer, RtpPacket};
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,8 @@ mod apple {
 
     unsafe extern "C" {
         fn pf_video_new() -> *mut c_void;
+        fn pf_video_mapping(decoder: *mut c_void, width: u32, height: u32) -> i32;
+        fn pf_video_align(decoder: *mut c_void, bytes: *const u8, length: usize) -> i32;
         fn pf_video_free(decoder: *mut c_void);
         fn pf_video_push(decoder: *mut c_void, bytes: *const u8, len: usize);
         fn pf_video_jpeg(decoder: *mut c_void, len: *mut usize, width: u32, height: u32)
@@ -83,6 +85,25 @@ mod apple {
     pub(crate) struct Frames(Arc<Mutex<Option<Decoder>>>);
 
     impl Frames {
+        pub(crate) fn mapping(&self, changed: Instant, width: u32, height: u32) -> Option<i32> {
+            let slot = self.0.lock().ok()?;
+            let d = slot.as_ref()?;
+            if !fresh(d.1, changed, Instant::now()) {
+                return None;
+            }
+            let value = unsafe { pf_video_mapping(d.0, width, height) };
+            (value != 0).then_some(value)
+        }
+
+        pub(crate) fn align(&self, png: &[u8]) -> i32 {
+            let Ok(slot) = self.0.lock() else { return 0 };
+            let Some(d) = slot.as_ref() else { return 0 };
+            if d.1.elapsed() >= Duration::from_millis(200) {
+                return 0;
+            }
+            unsafe { pf_video_align(d.0, png.as_ptr(), png.len()) }
+        }
+
         pub(crate) fn jpeg(&self, changed: Instant, width: u32, height: u32) -> Option<Vec<u8>> {
             let lock = self.0.lock().ok()?;
             let decoder = lock.as_ref()?;

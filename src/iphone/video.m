@@ -8,11 +8,14 @@
     VTDecompressionSessionRef session;
     CVPixelBufferRef frame;
     CIContext *context;
+    int orientation;
+    CGSize referenceSize;
 }
 @end
 
 @implementation PFVideo
 - (void)reset {
+    orientation = 0;
     if (session) {
         VTDecompressionSessionInvalidate(session);
         CFRelease(session);
@@ -102,12 +105,58 @@
     if (status || !frame) [self reset];
 }
 
+- (int)mapping:(CGSize)size {
+    if (!frame) return 0;
+    if (CVPixelBufferGetWidth(frame) == size.width && CVPixelBufferGetHeight(frame) == size.height) return 1;
+    return CGSizeEqualToSize(referenceSize, size) ? orientation : 0;
+}
+
+static CIImage *resize(CIImage *image, CGSize size) {
+    CGSize source = image.extent.size;
+    return [image imageByApplyingTransform:CGAffineTransformMakeScale(size.width / source.width, size.height / source.height)];
+}
+
+// The stream follows the panel, while screenshots follow the current UI orientation.
+// Compare all plausible rotations against a fresh screenshot, never guess from aspect alone.
+- (int)align:(NSData *)png {
+    orientation = 0;
+    if (!frame) return 0;
+    CIImage *reference = [CIImage imageWithData:png];
+    if (!reference) return 0;
+    referenceSize = reference.extent.size;
+    CIImage *raw = [CIImage imageWithCVPixelBuffer:frame];
+    if (CGSizeEqualToSize(raw.extent.size, referenceSize)) return 1;
+    if (!context) context = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer:@YES}];
+    CGRect square = CGRectMake(0, 0, 32, 32);
+    uint8_t expected[1024] = {}, actual[1024] = {};
+    [context render:resize(reference, square.size) toBitmap:expected rowBytes:32 bounds:square format:kCIFormatL8 colorSpace:nil];
+    int best = INT_MAX, second = INT_MAX, match = 0;
+    for (int i = 1; i <= 8; ++i) {
+        if (i != 1 && i != 3 && i != 6 && i != 8) continue;
+        CIImage *candidate = [raw imageByApplyingOrientation:i];
+        CGSize s = candidate.extent.size;
+        if (fabs(s.width * referenceSize.height / (s.height * referenceSize.width) - 1) > 0.02) continue;
+        [context render:resize(candidate, square.size) toBitmap:actual rowBytes:32 bounds:square format:kCIFormatL8 colorSpace:nil];
+        int error = 0;
+        for (int k = 0; k < 1024; ++k) error += abs(actual[k] - expected[k]);
+        if (error < best) { second = best; best = error; match = i; }
+        else if (error < second) second = error;
+    }
+    if (best < 18 * 1024 && second - best > 5 * 1024) orientation = match;
+    return orientation;
+}
+
 - (NSData *)jpeg:(uint32_t)width height:(uint32_t)height {
-    if (!frame || CVPixelBufferGetWidth(frame) != width || CVPixelBufferGetHeight(frame) != height)
-        return nil;
-    if (!context) context = [CIContext contextWithOptions:nil];
+    if (!frame) return nil;
+    CIImage *image = [CIImage imageWithCVPixelBuffer:frame];
+    CGSize size = CGSizeMake(width, height);
+    if (!CGSizeEqualToSize(image.extent.size, size)) {
+        if (!orientation || !CGSizeEqualToSize(referenceSize, size)) return nil;
+        image = resize([image imageByApplyingOrientation:orientation], size);
+    }
+    if (!context) context = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer:@YES}];
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    NSData *data = [context JPEGRepresentationOfImage:[CIImage imageWithCVPixelBuffer:frame]
+    NSData *data = [context JPEGRepresentationOfImage:image
                                           colorSpace:space options:@{}];
     CGColorSpaceRelease(space);
     return data;
@@ -116,6 +165,16 @@
 
 void *pf_video_new(void) {
     return (__bridge_retained void *)[PFVideo new];
+}
+
+int pf_video_mapping(void *video, uint32_t width, uint32_t height) {
+    return [(__bridge PFVideo *)video mapping:CGSizeMake(width, height)];
+}
+
+int pf_video_align(void *video, const uint8_t *bytes, size_t length) {
+    @autoreleasepool {
+        return [(__bridge PFVideo *)video align:[NSData dataWithBytes:bytes length:length]];
+    }
 }
 
 void pf_video_free(void *video) {
