@@ -865,6 +865,10 @@ fn bind_display(
         .is_some_and(|last| last.display_geometry_hash != screen.coordinates.display_geometry_hash)
     {
         device.input = None;
+        #[cfg(any(target_os = "ios", target_os = "visionos"))]
+        if let Some(media) = &device.media {
+            media.frames.invalidate_geometry();
+        }
     }
     Ok((screen.png, screen.coordinates))
 }
@@ -1231,6 +1235,7 @@ impl Executor for IphoneExecutor {
                     .media_failed_at
                     .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
             {
+                fallback_chain.push("iphone_media_cooldown".into());
                 fallback_chain.push("iphone_hid_without_stream".into());
             } else if device
                 .media
@@ -1243,18 +1248,23 @@ impl Executor for IphoneExecutor {
                 }
                 // No input has been sent yet. Some phones still route HID without
                 // a display stream. Keep the final capture and fence in perform.
-                match Media::start(device).await {
+                use tracing::instrument::WithSubscriber;
+                match Media::start(device)
+                    .with_subscriber(tracing::subscriber::NoSubscriber::default())
+                    .await
+                {
                     Ok(media) => {
                         // Starting video rematches the input devices.
                         device.input = None;
                         device.media_failed_at = None;
                         device.media = Some(media);
                     }
-                    Err(_) if fallback_allowed => {
+                    Err(stage) if fallback_allowed => {
                         device.media_failed_at = Some(std::time::Instant::now());
+                        fallback_chain.push(stage.into());
                         fallback_chain.push("iphone_hid_without_stream".into());
                     }
-                    Err(error) => return Err(error),
+                    Err(_) => return Err(service_error()),
                 }
             }
             check_protocol_boundary(cancellation, deadline)?;
@@ -1395,66 +1405,75 @@ struct Media {
 }
 
 impl Media {
-    async fn start(device: &mut Device) -> Result<Self, ProtocolError> {
+    // Match the Device Hub controller profile in idevice's coredevice_stream tool.
+    fn offers(ssrc: u32) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+        let info = CallInfoBlob {
+            client_version: 1,
+            device_type: "Mac17,7".into(),
+            framework_version: "2205.3.1".into(),
+            os_version: "25F71".into(),
+            ..Default::default()
+        };
+        let call_id = || Uuid::new_v4().to_string().to_ascii_uppercase();
+        let audio =
+            build_screen_audio_offer(&call_id(), &info).map_err(|_| "iphone_media_audio_offer")?;
+        let video = build_screen_video_offer(&call_id(), &info, ssrc)
+            .map_err(|_| "iphone_media_video_offer")?;
+        Ok((audio, video))
+    }
+
+    async fn start(device: &mut Device) -> Result<Self, &'static str> {
         let mut client: DisplayServiceClient<Wire> = device
             .rsd
             .connect(&mut device.adapter)
             .await
-            .map_err(|_| service_error())?;
+            .map_err(|_| "iphone_media_connect")?;
         let audio = device
             .adapter
             .bind_udp(0)
             .await
-            .map_err(|_| service_error())?;
+            .map_err(|_| "iphone_media_audio_bind")?;
         let video = device
             .adapter
             .bind_udp(0)
             .await
-            .map_err(|_| service_error())?;
+            .map_err(|_| "iphone_media_video_bind")?;
         let receiver = device.adapter.host_ip().to_string();
         let sender = device.adapter.peer_ip().to_string();
         let session = Uuid::new_v4();
-        let info = CallInfoBlob {
-            client_version: 1,
-            device_type: "iPhone".into(),
-            framework_version: "2205.3.1".into(),
-            os_version: "27.0".into(),
-            ..Default::default()
-        };
-        let offer = build_screen_audio_offer(&Uuid::new_v4().to_string(), &info)
-            .map_err(|_| service_error())?;
-        // Audio refusal does not prevent a video session from authorizing HID.
-        let _ = client
+        let ssrc = Uuid::new_v4().as_u128() as u32;
+        let (audio_offer, video_offer) = Self::offers(ssrc)?;
+        // Audio establishes the shared session and its screen video rules.
+        client
             .start_media_stream(build_start_audio_parameters(
                 &receiver,
                 audio.local_port(),
                 &sender,
                 50000,
-                offer,
+                audio_offer,
                 140,
                 session,
             ))
-            .await;
-        let offer = build_screen_video_offer(&Uuid::new_v4().to_string(), &info, 1)
-            .map_err(|_| service_error())?;
+            .await
+            .map_err(|_| "iphone_media_audio_start")?;
         client
             .start_media_stream(build_start_video_parameters(
                 &receiver,
                 video.local_port(),
                 &sender,
                 50001,
-                offer,
+                video_offer,
                 140,
                 device.display.as_ref().map_or(1, |(_, id)| *id),
                 session,
             ))
             .await
-            .map_err(|_| service_error())?;
+            .map_err(|_| "iphone_media_video_start")?;
         // HID accepts writes even if the display stream hasn't started routing input.
         let first = tokio::time::timeout(Duration::from_secs(3), video.recv())
             .await
-            .map_err(|_| service_error())?
-            .map_err(|_| service_error())?;
+            .map_err(|_| "iphone_media_video_timeout")?
+            .map_err(|_| "iphone_media_video_recv")?;
         #[cfg(any(target_os = "ios", target_os = "visionos"))]
         let frames = video::Frames::default();
         #[cfg(any(target_os = "ios", target_os = "visionos"))]
@@ -1466,7 +1485,7 @@ impl Media {
             video: tokio::spawn(async move {
                 #[cfg(any(target_os = "ios", target_os = "visionos"))]
                 if decode {
-                    return reader.receive(&video, first).await;
+                    return reader.receive(&video, first, ssrc).await;
                 }
                 drop(first);
                 while video.recv().await.is_ok() {}
@@ -2033,6 +2052,35 @@ async fn keyboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_offers_use_distinct_calls_and_the_same_controller_profile() {
+        let (audio, video) = Media::offers(42).unwrap();
+        let parse = |bytes: &[u8], mode| {
+            let offer: plist::Dictionary = plist::from_bytes(bytes).unwrap();
+            assert_eq!(
+                offer["avcMediaStreamNegotiatorMode"].as_signed_integer(),
+                Some(mode)
+            );
+            let id = offer["avcMediaStreamOptionCallID"].as_string().unwrap();
+            assert_eq!(
+                id,
+                Uuid::parse_str(id)
+                    .unwrap()
+                    .to_string()
+                    .to_ascii_uppercase()
+            );
+            let profile = offer["avcMediaStreamOptionRemoteEndpointInfo"]
+                .as_data()
+                .unwrap();
+            assert_eq!(
+                profile,
+                b"\x08\x00\x10\x01\x1a\x07Mac17,7\x22\x082205.3.1\x2a\x0525F71"
+            );
+            id.to_owned()
+        };
+        assert_ne!(parse(&audio, 6), parse(&video, 5));
+    }
 
     #[test]
     fn links_require_an_app_and_preserve_the_destination() {

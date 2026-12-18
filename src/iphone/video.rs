@@ -60,11 +60,12 @@ impl FrameTiming {
     }
 
     fn can_preview(&self, changed: Instant, now: Instant) -> bool {
-        // New pictures do not refresh the last screenshot's orientation evidence.
+        // Input invalidates pixels, not the decoder's panel orientation. Only a
+        // successful screenshot comparison can renew the orientation evidence.
         fresh(self.arrived, changed, now)
             && self
                 .calibrated
-                .is_some_and(|at| at > changed && now.duration_since(at) < Duration::from_secs(1))
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(10))
     }
 }
 
@@ -103,6 +104,14 @@ mod apple {
     pub(crate) struct Frames(Arc<Mutex<Option<Decoder>>>);
 
     impl Frames {
+        pub(crate) fn invalidate_geometry(&self) {
+            if let Ok(mut slot) = self.0.lock()
+                && let Some(decoder) = slot.as_mut()
+            {
+                decoder.1.calibrated = None;
+            }
+        }
+
         pub(crate) fn align(&self, changed: Instant, png: &[u8]) {
             let Ok(mut slot) = self.0.lock() else { return };
             let Some(d) = slot.as_mut() else { return };
@@ -132,7 +141,12 @@ mod apple {
             }
         }
 
-        pub(crate) async fn receive(&self, socket: &UdpSocketHandle, mut datagram: UdpDatagram) {
+        pub(crate) async fn receive(
+            &self,
+            socket: &UdpSocketHandle,
+            mut datagram: UdpDatagram,
+            ssrc: u32,
+        ) {
             let mut picture = Picture::default();
             let start = Instant::now();
             let mut arrived = start;
@@ -172,7 +186,7 @@ mod apple {
                             }
                             count = count.wrapping_add(1);
                             let _ = socket
-                                .send_to(port, build_frame_ack(1, packet.timestamp))
+                                .send_to(port, build_frame_ack(ssrc, packet.timestamp))
                                 .await;
                         }
                         Err(()) => {
@@ -188,7 +202,7 @@ mod apple {
                                     .send_to(
                                         port,
                                         build_keyframe_request(
-                                            1,
+                                            ssrc,
                                             "praefectus",
                                             packet.ssrc,
                                             &[],
@@ -203,7 +217,7 @@ mod apple {
                     if last_report.elapsed() >= Duration::from_millis(50) {
                         last_report = Instant::now();
                         let report = build_rctl(
-                            1,
+                            ssrc,
                             start.elapsed().as_millis() as u16,
                             count,
                             seq.wrapping_sub(base),
@@ -226,7 +240,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fresh_frames_do_not_extend_calibration_or_carry_it_across_input() {
+    fn only_post_input_frames_can_reuse_bounded_orientation_calibration() {
         let changed = Instant::now();
         let first = changed + Duration::from_millis(1);
         let mut timing = FrameTiming {
@@ -235,10 +249,17 @@ mod tests {
         };
         assert!(!timing.can_preview(changed, first));
         timing.align(changed, first, || true);
-        timing.arrived = first + Duration::from_millis(999);
-        assert!(timing.can_preview(changed, timing.arrived));
-        assert!(!timing.can_preview(first, timing.arrived));
-        assert!(!timing.can_preview(changed, first + Duration::from_secs(1)));
+        let input = first + Duration::from_millis(50);
+        assert!(!timing.can_preview(input, input));
+        timing.arrived = input + Duration::from_millis(1);
+        assert!(timing.can_preview(input, timing.arrived));
+        assert!(!timing.can_preview(input, timing.arrived + Duration::from_millis(200)));
+        let another_input = first + Duration::from_secs(9);
+        timing.arrived = first + Duration::from_millis(9999);
+        assert!(timing.can_preview(another_input, timing.arrived));
+        assert!(!timing.can_preview(another_input, first + Duration::from_secs(10)));
+        timing.align(another_input, timing.arrived, || true);
+        assert!(timing.can_preview(another_input, first + Duration::from_secs(10)));
     }
 
     #[test]
