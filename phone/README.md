@@ -35,6 +35,8 @@ On iOS use `IphoneConfig::on_phone(port, record)` with a host-managed loopback V
 
 Pass the same executor to `praefectus::Engine::new` with a private ledger and your host verifier. Sign the approved action and target together. See the [signed example](https://github.com/softwarecorporation/praefectus/blob/v0.10.0/examples/signed_execution.rs) for the protocol and the [Rust host](https://github.com/softwarecorporation/praefectus/blob/v0.10.0/native/iphone/src/lib.rs) for phone-specific requests. Inspect `report.terminal()` after execution. Reconcile `outcome_unknown` with the device instead of resending the action.
 
+Use `VerificationPolicy::None` for unverified delivery and inspect the device afterward to confirm the result. The phone rejects the signed example's `TargetState` policy. Its only other supported policy, `SnapshotChanged`, cannot prove the requested effect, even if pixels change.
+
 The executor checks pixels by default. `allow_dynamic_input()` can send taps or text to a different control if focus or content changes. Keep pairing records, screenshots and typed text out of logs.
 
 For `scroll`, set `amount` to 1. Leave a quarter of the display free in the direction of finger travel, opposite the scroll direction. The executor rejects shorter paths before contact rather than risk a tap.
