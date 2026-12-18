@@ -140,5 +140,5 @@ jobs:
       - run: cargo deny check advisories bans licenses sources
       - run: test "$(sed -n '3p' LICENSE)" = "Copyright (c) 2026 The Software Company of Hong Kong & Contributors"
       - run: test "$(sed -n 's/^license = //p' Cargo.toml)" = '"ISC"'
-      - run: '! rg -n "rs_peekaboo" Cargo.toml Cargo.lock src tests plugins'
+      - run: '! rg -n "rs_peekaboo" Cargo.toml Cargo.lock src phone tests plugins'
       - run: '! git grep -I -n -E -e "-----BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}"'
