@@ -7,8 +7,9 @@ use praefectus::{
     Action, ActionRequest, ApplicationOperation, AuthorityGrant, CancellationToken,
     Ed25519AuthorityVerifier, Engine, Executor, InteractionMode, NativeExecutor, PROTOCOL_VERSION,
     SafetyClass, SignedAuthority, SurfaceRef, TargetRef, Terminal, VerificationPolicy,
-    canonical_authority_bytes, normalized_action_hash,
+    canonical_authority_bytes, hash_bytes, normalized_action_hash,
 };
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 const FACETIME: &str = "/System/Applications/FaceTime.app/Contents/MacOS/FaceTime";
@@ -17,7 +18,7 @@ const FACETIME_NOTIFICATION_BRIDGE: &str = "/System/Library/PrivateFrameworks/Fa
 
 fn destination_input(command: &str, value: String) -> (Action, VerificationPolicy) {
     if command == "set-destination" {
-        let sha256 = hex::encode(Sha256::digest(value.as_bytes()));
+        let sha256 = hash_bytes(value.as_bytes());
         (
             Action::SetValue { value },
             VerificationPolicy::TargetValueHash { sha256 },
@@ -37,7 +38,7 @@ fn destination_input(command: &str, value: String) -> (Action, VerificationPolic
 
 fn destination_matches(state: &serde_json::Value, destination: &str) -> bool {
     state.get("value_hash").and_then(serde_json::Value::as_str)
-        == Some(hex::encode(Sha256::digest(destination.as_bytes())).as_str())
+        == Some(hash_bytes(destination.as_bytes()).as_str())
 }
 
 fn approve_destination(configured: Option<&str>, destination: &str) -> Result<(), &'static str> {

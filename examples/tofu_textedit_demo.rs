@@ -6,10 +6,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use praefectus::{
     Action, ActionRequest, AuthorityGrant, CancellationToken, Ed25519AuthorityVerifier, Effect,
     Engine, InteractionMode, NativeExecutor, PROTOCOL_VERSION, SafetyClass, SignedAuthority,
-    SurfaceRef, TargetRef, Terminal, VerificationPolicy, canonical_authority_bytes,
+    SurfaceRef, TargetRef, Terminal, VerificationPolicy, canonical_authority_bytes, hash_bytes,
     normalized_action_hash,
 };
-use sha2::{Digest, Sha256};
 
 const WINDOW: &str = "Tofu Praefectus Demo.txt";
 const NOTE: &str = "KL / haze story research\nJournalist briefing - 15 October 2026\n\nSingapore: the Kalimantan connection\nMSS reported on 14 October that dense smoke from Kalimantan fires was drifting towards Singapore on southeasterly winds. Smoke was also present over Sumatra.\nhttps://www.weather.gov.sg/haze-situation-update-14-october-2026/\n\nMalaysia: regional evidence, local questions\nNEA’s regional update on 15 October describes smoke over Peninsular Malaysia, Kalimantan and Sumatra. It does not establish a current reading or exact smoke source for a particular KL neighbourhood.\nhttps://www.nea.gov.sg/corporate-functions/weather/regional-haze-situation\n\nReporting leads\nCheck Malaysia’s APIMS for current local readings, ask the relevant agencies about transport pathways, and seek comment from KL residents. These are suggested follow-ups, not interviews already conducted.\nhttps://apims.doe.gov.my/\n\nDated research, not a live air-quality monitor. Sources read by the host in a real browser. Written into TextEdit through Praefectus with signed authority and value-hash verification.\n";
@@ -93,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         interaction_mode: InteractionMode::Interactive,
         deadline_at_ms: deadline,
         verification: VerificationPolicy::TargetValueHash {
-            sha256: hex::encode(Sha256::digest(NOTE.as_bytes())),
+            sha256: hash_bytes(NOTE.as_bytes()),
         },
         safety: SafetyClass::Reversible,
     };

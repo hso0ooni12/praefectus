@@ -7,11 +7,10 @@ use praefectus::{
     Action, ActionRequest, AuthorityGrant, CancellationToken, DenyAuthority,
     Ed25519AuthorityVerifier, Engine, InteractionMode, NativeExecutor, PROTOCOL_VERSION,
     SafetyClass, SignedAuthority, SurfaceRef, TargetRef, Terminal, VerificationPolicy,
-    canonical_authority_bytes, default_ledger_path, global_input_allowance, normalized_action_hash,
-    now_ms, persist_no_yolo, semantic::SemanticObservation,
+    canonical_authority_bytes, default_ledger_path, global_input_allowance, hash_bytes,
+    normalized_action_hash, now_ms, persist_no_yolo, semantic::SemanticObservation,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 const EXIT_USAGE: u8 = 2;
 const EXIT_PROTOCOL: u8 = 3;
@@ -222,7 +221,7 @@ fn execute_input<E: praefectus::Executor + 'static>(
         .min(input.observation.expires_at_ms);
     let verification = match (&input.action, input.verification) {
         (Action::SetValue { value }, None) => VerificationPolicy::TargetValueHash {
-            sha256: hex::encode(Sha256::digest(value.as_bytes())),
+            sha256: hash_bytes(value.as_bytes()),
         },
         (_, verification) => verification.unwrap_or(VerificationPolicy::None),
     };

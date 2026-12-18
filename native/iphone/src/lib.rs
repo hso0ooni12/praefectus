@@ -4,13 +4,12 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::VerifyingKey;
 use praefectus::{
     Action, ActionRequest, AuthorityGrant, CancellationToken, Ed25519AuthorityVerifier, Engine,
     Executor, InteractionMode, PROTOCOL_VERSION, SafetyClass, SignedAuthority, TargetRef,
-    VerificationPolicy, canonical_authority_bytes, normalized_action_hash,
+    VerificationPolicy, canonical_authority_bytes, normalized_action_hash, now_ms as now,
 };
 use praefectus_phone::{
     DeveloperImage, IphoneConfig, IphoneExecutor, IphonePairing, PairingUpdate,
@@ -84,13 +83,6 @@ enum Command {
     Execute {
         request: Box<ActionRequest>,
     },
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
 }
 
 fn prepare(
