@@ -69,7 +69,6 @@ fn build_video() {
         "VideoToolbox",
         "CoreImage",
         "CoreGraphics",
-        "ImageIO",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
