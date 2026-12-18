@@ -355,6 +355,8 @@ async fn open_tunnel(
     let stream = tokio::net::TcpStream::connect(SocketAddr::new(config.endpoint.ip(), port))
         .await
         .map_err(|_| service_error())?;
+    // The tunnel carries inner TCP acknowledgements as small writes.
+    stream.set_nodelay(true).map_err(|_| service_error())?;
     let tunnel = connect_tls_psk_tunnel_native(stream, pairing.encryption_key())
         .await
         .map_err(|_| service_error())?;
@@ -1256,8 +1258,16 @@ impl Executor for IphoneExecutor {
                 }
             }
             check_protocol_boundary(cancellation, deadline)?;
-            let result =
-                perform(device, action, target, cancellation, deadline, &mut started).await;
+            let result = perform(
+                device,
+                action,
+                target,
+                cancellation,
+                deadline,
+                &mut started,
+                &mut fallback_chain,
+            )
+            .await;
             device.changed_at = std::time::Instant::now();
             result
         });
@@ -1672,6 +1682,7 @@ async fn perform(
     cancellation: &CancellationToken,
     deadline: i64,
     started: &mut bool,
+    fallback_chain: &mut Vec<String>,
 ) -> Result<(), ProtocolError> {
     // Open the required services before the final frame check.
     let contact_display = contact_display(device.display.as_ref().map(|(_, id)| *id), action);
@@ -1699,13 +1710,26 @@ async fn perform(
         device.input = Some(IndigoInput::new(client));
     }
     let record = device.last.clone().ok_or_else(stale)?;
-    let (_, live) = capture(device).await?;
-    let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
-    let destination = if let Action::Drag { to, .. } = action {
-        Some(validate_fence(&record, &live, to)?)
-    } else {
-        None
-    };
+    // Dynamic actions need fresh geometry, not a second full transfer of the pixels.
+    let panel = record.displays.first().ok_or_else(stale)?;
+    let dynamic = device.live && dynamic_input(action, device.allow_dynamic_input);
+    let (point, destination) =
+        if dynamic && displays::confirms_geometry(device, panel.width, panel.height).await {
+            (validate_fence(&record, &record, target)?, None)
+        } else {
+            if dynamic {
+                fallback_chain.push("iphone_geometry_from_png".into());
+            }
+            let (_, live) = capture(device).await?;
+            let point =
+                validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
+            let destination = if let Action::Drag { to, .. } = action {
+                Some(validate_fence(&record, &live, to)?)
+            } else {
+                None
+            };
+            (point, destination)
+        };
     let Some(mut touch) = touch else {
         check_protocol_boundary(cancellation, deadline)?;
         let input = device.input.as_mut().ok_or_else(service_error)?;

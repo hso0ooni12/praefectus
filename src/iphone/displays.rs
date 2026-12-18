@@ -28,6 +28,27 @@ impl IphoneExecutor {
     }
 }
 
+pub(super) async fn confirms_geometry(device: &mut Device, width: i64, height: i64) -> bool {
+    use tracing::instrument::WithSubscriber;
+    let Some((id, video)) = device.display.clone() else {
+        return false;
+    };
+    let query = discover(device).with_subscriber(tracing::subscriber::NoSubscriber::default());
+    let Ok(Some(routes)) = tokio::time::timeout(Duration::from_millis(250), query).await else {
+        return false;
+    };
+    matches_panel(&routes, &id, video, width, height)
+}
+
+fn matches_panel(routes: &[Json], id: &str, video: i64, width: i64, height: i64) -> bool {
+    routes.iter().any(|route| {
+        route["id"] == id
+            && route["video"] == video
+            && route["pixels"][0] == width
+            && route["pixels"][1] == height
+    })
+}
+
 async fn discover(device: &mut Device) -> Option<Vec<Json>> {
     let mut services = device.rsd.services.values().filter(|service| {
         service
@@ -104,6 +125,17 @@ fn normalize(output: &Value) -> Option<Vec<Json>> {
 mod tests {
     use super::*;
     use plist_macro::plist;
+
+    #[test]
+    fn preflight_requires_the_same_panel_and_ordered_bounds() {
+        let routes = [json!({"id":"inner", "video":2, "native":[800,900], "pixels":[750,850]})];
+        assert!(matches_panel(&routes, "inner", 2, 750, 850));
+        assert!(!matches_panel(&routes, "outer", 2, 750, 850));
+        assert!(!matches_panel(&routes, "inner", 1, 750, 850));
+        assert!(!matches_panel(&routes, "inner", 2, 850, 750));
+        assert!(!matches_panel(&routes, "inner", 2, 800, 900));
+        assert!(!matches_panel(&[], "inner", 2, 750, 850));
+    }
 
     #[test]
     fn keeps_integrated_routes_paired_and_omits_external_displays() {
