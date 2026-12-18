@@ -1243,9 +1243,9 @@ impl Executor for IphoneExecutor {
                 .is_none_or(|media| media.video.is_finished())
             {
                 started = true;
-                if device.media.take().is_some() {
-                    device.input = None;
-                }
+                // Video can rematch input devices even if the first frame times out.
+                device.media = None;
+                device.input = None;
                 // No input has been sent yet. Some phones still route HID without
                 // a display stream. Keep the final capture and fence in perform.
                 use tracing::instrument::WithSubscriber;
@@ -1254,8 +1254,6 @@ impl Executor for IphoneExecutor {
                     .await
                 {
                     Ok(media) => {
-                        // Starting video rematches the input devices.
-                        device.input = None;
                         device.media_failed_at = None;
                         device.media = Some(media);
                     }
@@ -1455,7 +1453,7 @@ impl Media {
                 session,
             ))
             .await
-            .map_err(|_| "iphone_media_audio_start")?;
+            .map_err(Self::audio_failure)?;
         client
             .start_media_stream(build_start_video_parameters(
                 &receiver,
@@ -1497,6 +1495,23 @@ impl Media {
         // Drain the first keyframe while backboardd rematches input devices.
         tokio::time::sleep(Duration::from_millis(300)).await;
         Ok(media)
+    }
+
+    fn audio_failure(error: idevice::IdeviceError) -> &'static str {
+        use idevice::core_device::CoreDeviceError;
+        match error {
+            idevice::IdeviceError::CoreDevice(CoreDeviceError::DeviceError(_)) => {
+                "iphone_media_audio_refused"
+            }
+            idevice::IdeviceError::CoreDevice(
+                CoreDeviceError::MissingField(_) | CoreDeviceError::MalformedField(_),
+            )
+            | idevice::IdeviceError::UnexpectedResponse(_) => "iphone_media_audio_reply",
+            idevice::IdeviceError::Socket(_) | idevice::IdeviceError::Timeout => {
+                "iphone_media_audio_io"
+            }
+            _ => "iphone_media_audio_start",
+        }
     }
 }
 impl Drop for Media {
@@ -1832,7 +1847,9 @@ async fn perform(
                 "backspace" => 0x2a,
                 _ => 0x29,
             };
-            keyboard(device, &[code], cancellation, deadline).await
+            keyboard(device, touch, &[code], cancellation, deadline)
+                .await
+                .map(drop)
         }
         Action::TypeText { text, .. } if direct_text(action) => {
             let input = device.input.as_mut().ok_or_else(service_error)?;
@@ -1872,7 +1889,7 @@ async fn perform(
                 .await
                 .map_err(|_| service_error())?;
             check_protocol_boundary(cancellation, deadline)?;
-            keyboard(device, &[0xe3, 0x19], cancellation, deadline).await?;
+            let client = keyboard(device, touch, &[0xe3, 0x19], cancellation, deadline).await?;
             if matches!(
                 action,
                 Action::TypeText {
@@ -1881,7 +1898,7 @@ async fn perform(
                 }
             ) {
                 check_protocol_boundary(cancellation, deadline)?;
-                keyboard(device, &[0x28], cancellation, deadline).await?;
+                keyboard(device, client, &[0x28], cancellation, deadline).await?;
             }
             Ok(())
         }
@@ -2016,15 +2033,11 @@ async fn close_after_keyboard_cleanup_with_spawn(
 
 async fn keyboard(
     device: &mut Device,
+    client: UniversalHidServiceClient<Wire>,
     usages: &[u16],
     cancellation: &CancellationToken,
     deadline: i64,
-) -> Result<(), ProtocolError> {
-    let client: UniversalHidServiceClient<Wire> = device
-        .rsd
-        .connect(&mut device.adapter)
-        .await
-        .map_err(|_| service_error())?;
+) -> Result<UniversalHidServiceClient<Wire>, ProtocolError> {
     check_protocol_boundary(cancellation, deadline)?;
     HidKeyboard::create(
         client,
@@ -2045,13 +2058,33 @@ async fn keyboard(
         .await
         .map_err(|_| service_error())?;
     keyboard.release().await?;
-    device.held_keyboard = None;
-    Ok(())
+    Ok(device
+        .held_keyboard
+        .take()
+        .ok_or_else(service_error)?
+        .client)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_failures_never_include_device_details() {
+        use idevice::core_device::CoreDeviceError;
+        assert_eq!(
+            Media::audio_failure(CoreDeviceError::DeviceError("private".into()).into()),
+            "iphone_media_audio_refused"
+        );
+        assert_eq!(
+            Media::audio_failure(CoreDeviceError::MissingField("private").into()),
+            "iphone_media_audio_reply"
+        );
+        assert_eq!(
+            Media::audio_failure(idevice::IdeviceError::Timeout),
+            "iphone_media_audio_io"
+        );
+    }
 
     #[test]
     fn screen_offers_use_distinct_calls_and_the_same_controller_profile() {
