@@ -1640,23 +1640,31 @@ impl IndigoInput {
         self.release().await
     }
 
-    async fn scroll(
+    async fn swipe(
         &mut self,
-        direction: &Direction,
+        action: &Action,
+        destination: Option<&NativePoint>,
         panel: &DisplayGeometry,
+        cancellation: &CancellationToken,
+        deadline: i64,
     ) -> Result<(), ProtocolError> {
         let Some(IndigoKey::Contact { display, x, y }) = self.held.last_mut() else {
             return Err(service_error());
         };
         let (start_x, start_y) = (*x, *y);
-        let (dx, dy) = match direction {
-            Direction::Down => (0, -panel.height / 4),
-            Direction::Up => (0, panel.height / 4),
-            Direction::Right => (-panel.width / 4, 0),
-            Direction::Left => (panel.width / 4, 0),
+        let (dx, dy) = match (action, destination) {
+            (Action::Drag { .. }, Some(to)) => (to.x - start_x, to.y - start_y),
+            (Action::Scroll { direction, .. }, _) => match direction {
+                Direction::Down => (0, -panel.height / 4),
+                Direction::Up => (0, panel.height / 4),
+                Direction::Right => (-panel.width / 4, 0),
+                Direction::Left => (panel.width / 4, 0),
+            },
+            _ => return Err(stale()),
         };
         for i in 1..=20 {
             tokio::time::sleep(Duration::from_millis(10)).await;
+            check_protocol_boundary(cancellation, deadline)?;
             *x = (start_x + dx * i / 20).clamp(0, panel.width - 1);
             *y = (start_y + dy * i / 20).clamp(0, panel.height - 1);
             self.client
@@ -1682,6 +1690,18 @@ impl IndigoInput {
     }
 }
 
+// A video stream does not give raw mainTouchscreen reports a display selector.
+fn contact_display(display: Option<i64>, action: &Action) -> Option<u64> {
+    match (display, action) {
+        (Some(id), Action::Click { .. } | Action::Scroll { .. } | Action::Drag { .. })
+            if id > 1 =>
+        {
+            Some(id as u64)
+        }
+        _ => None,
+    }
+}
+
 async fn perform(
     device: &mut Device,
     action: &Action,
@@ -1691,13 +1711,7 @@ async fn perform(
     started: &mut bool,
 ) -> Result<(), ProtocolError> {
     // Open the required services before the final frame check.
-    // Raw mainTouchscreen reports cannot select a secondary panel without a stream.
-    let contact_display = match (&device.display, &device.media, action) {
-        (Some((_, id)), None, Action::Click { .. } | Action::Scroll { .. }) if *id > 1 => {
-            Some(*id as u64)
-        }
-        _ => None,
-    };
+    let contact_display = contact_display(device.display.as_ref().map(|(_, id)| *id), action);
     let indigo_only = contact_display.is_some()
         || is_home(action)
         || address_shortcut(action)
@@ -1725,6 +1739,11 @@ async fn perform(
     let format = capture_format(dynamic_input(action, device.allow_dynamic_input));
     let (_, live) = capture(device, format).await?;
     let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
+    let destination = if let Action::Drag { to, .. } = action {
+        Some(validate_fence(&record, &live, to)?)
+    } else {
+        None
+    };
     let Some(mut touch) = touch else {
         check_protocol_boundary(cancellation, deadline)?;
         let input = device.input.as_mut().ok_or_else(service_error)?;
@@ -1738,11 +1757,16 @@ async fn perform(
             if let Some(duration) = click_duration(action) {
                 return input.hold(key, duration).await;
             }
-            let Action::Scroll { direction, .. } = action else {
-                return Err(service_error());
-            };
             input.press(key).await?;
-            input.scroll(direction, &record.displays[0]).await?;
+            input
+                .swipe(
+                    action,
+                    destination.as_ref(),
+                    &record.displays[0],
+                    cancellation,
+                    deadline,
+                )
+                .await?;
             return input.release().await;
         }
         if address_shortcut(action) {
@@ -1758,11 +1782,6 @@ async fn perform(
         input.release().await?;
         tokio::time::sleep(Duration::from_millis(80)).await;
         return Ok(());
-    };
-    let destination = if let Action::Drag { to, .. } = action {
-        Some(validate_fence(&record, &live, to)?)
-    } else {
-        None
     };
     let display = &device.last.as_ref().ok_or_else(stale)?.displays[0];
     let (x, y) = hid_point(&point, display);
@@ -2704,53 +2723,125 @@ mod tests {
     }
 
     #[test]
-    fn secondary_scroll_moves_on_the_selected_panel_and_releases_at_destination() {
+    fn secondary_contacts_target_the_selected_display() {
+        let click = |button| Action::Click {
+            button,
+            count: 1,
+            allow_coordinate_fallback: false,
+        };
+        for action in [
+            click(MouseButton::Left),
+            click(MouseButton::Right),
+            Action::Scroll {
+                direction: Direction::Down,
+                amount: 1,
+            },
+            Action::Drag {
+                to: screen().target(150, 300).unwrap(),
+                button: MouseButton::Left,
+            },
+        ] {
+            assert_eq!(contact_display(Some(2), &action), Some(2));
+            assert_eq!(contact_display(Some(1), &action), None);
+            assert_eq!(contact_display(None, &action), None);
+        }
+        assert_eq!(
+            contact_display(
+                Some(2),
+                &Action::Press {
+                    key: "home".into(),
+                    count: 1,
+                    delay_ms: None
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn secondary_scroll_and_drag_release_at_the_selected_panel_destination() {
         use tokio::io::AsyncReadExt;
         Runtime::new().unwrap().block_on(async {
-            let (mut input, mut peer) = indigo_wire().await;
-            let drain = tokio::spawn(async move {
-                let mut bytes = Vec::new();
-                peer.read_to_end(&mut bytes).await.unwrap();
-                bytes
-            });
-            let panel = &screen().coordinates.displays[0];
-            input
-                .press(IndigoKey::Contact {
-                    display: 2,
-                    x: 75,
-                    y: 450,
-                })
-                .await
-                .unwrap();
-            input.scroll(&Direction::Down, panel).await.unwrap();
-            input.release().await.unwrap();
-            drop(input);
-            let (mut expected, mut reference) = indigo_wire().await;
-            let reference_bytes = tokio::spawn(async move {
-                let mut bytes = Vec::new();
-                reference.read_to_end(&mut bytes).await.unwrap();
-                bytes
-            });
-            for i in 0..=21 {
-                let event = match i {
-                    0 => DigitizerEventType::Start,
-                    21 => DigitizerEventType::End,
-                    _ => DigitizerEventType::Position,
+            let screen = screen();
+            for (action, dx, dy) in [
+                (
+                    Action::Scroll {
+                        direction: Direction::Down,
+                        amount: 1,
+                    },
+                    0,
+                    -150,
+                ),
+                (
+                    Action::Drag {
+                        to: screen.target(300, 0).unwrap(),
+                        button: MouseButton::Left,
+                    },
+                    225,
+                    -450,
+                ),
+            ] {
+                let (mut input, mut peer) = indigo_wire().await;
+                let drain = tokio::spawn(async move {
+                    let mut bytes = Vec::new();
+                    peer.read_to_end(&mut bytes).await.unwrap();
+                    bytes
+                });
+                let record = screen.coordinates();
+                let destination = match &action {
+                    Action::Drag { to, .. } => Some(validate_fence(record, record, to).unwrap()),
+                    _ => None,
                 };
-                expected
-                    .client
-                    .send_digitizer(
-                        (75.0, (450 - i.min(20) * 150 / 20) as f64),
-                        None,
-                        event,
-                        DigitizerEdge::None,
-                        DigitizerTarget::Display(2),
+                input
+                    .press(IndigoKey::Contact {
+                        display: 2,
+                        x: 75,
+                        y: 450,
+                    })
+                    .await
+                    .unwrap();
+                input
+                    .swipe(
+                        &action,
+                        destination.as_ref(),
+                        &record.displays[0],
+                        &CancellationToken::default(),
+                        i64::MAX,
                     )
                     .await
                     .unwrap();
+                input.release().await.unwrap();
+                drop(input);
+                let (mut expected, mut reference) = indigo_wire().await;
+                let reference_bytes = tokio::spawn(async move {
+                    let mut bytes = Vec::new();
+                    reference.read_to_end(&mut bytes).await.unwrap();
+                    bytes
+                });
+                for i in 0..=21 {
+                    let event = match i {
+                        0 => DigitizerEventType::Start,
+                        21 => DigitizerEventType::End,
+                        _ => DigitizerEventType::Position,
+                    };
+                    expected
+                        .client
+                        .send_digitizer(
+                            (
+                                (75 + i.min(20) * dx / 20) as f64,
+                                (450 + i.min(20) * dy / 20) as f64,
+                            ),
+                            None,
+                            event,
+                            DigitizerEdge::None,
+                            DigitizerTarget::Display(2),
+                        )
+                        .await
+                        .unwrap();
+                }
+                drop(expected);
+                assert!(drain.await.unwrap() == reference_bytes.await.unwrap());
             }
-            drop(expected);
-            assert!(drain.await.unwrap() == reference_bytes.await.unwrap());
         });
     }
 
