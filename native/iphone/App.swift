@@ -90,6 +90,9 @@ private final class PhoneHost: ObservableObject {
             // Normalize binary plists to XML; the Rust bridge never logs credentials.
             let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
             let xml = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            guard xml.count <= 65536, let pairing = String(data: xml, encoding: .utf8)
+            else { throw HostError.unavailable }
+            _ = try bridge(["command": "validate_pairing", "pairing_plist": pairing])
             try Credentials.save("pairing", xml)
             status = "Pairing stored in this device’s Keychain. Connect when the VPN is ready."
         } catch { status = "Could not import pairing. No credentials were changed." }

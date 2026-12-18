@@ -1,6 +1,5 @@
 //! Operator-supervised FaceTime acceptance host, not a general execution bridge.
 //! Supply the comma-separated allowlist through PRAEFECTUS_APPROVED_DESTINATIONS.
-use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -98,9 +97,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cancellation = CancellationToken::default();
     let executor = NativeExecutor::default();
-    let mut seed = [0_u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
-    let key = SigningKey::from_bytes(&seed);
+    let key = {
+        let mut seed = [0_u8; 32];
+        getrandom::fill(&mut seed)?;
+        SigningKey::from_bytes(&seed)
+    };
     let authority = Ed25519AuthorityVerifier::new([(
         "facetime-acceptance-host".into(),
         "ephemeral".into(),
@@ -240,11 +241,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (action, target, verification, mode, SafetyClass::External)
     };
     let now = now_ms()?;
-    let operation_id = format!(
-        "facetime-{}-{now}-{}",
-        std::process::id(),
-        hex::encode(&seed[..8])
-    );
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce)?;
+    let operation_id = format!("facetime-{}", hex::encode(nonce));
     let deadline = now + 15_000;
     let mut request = ActionRequest {
         protocol_version: PROTOCOL_VERSION,
