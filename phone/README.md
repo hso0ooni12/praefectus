@@ -29,7 +29,9 @@ fn observe(endpoint: SocketAddr, record: &[u8], cancel: &CancellationToken)
 }
 ```
 
-On iOS use `IphoneConfig::on_phone(port, record)` with a host-managed loopback VPN. The separate `observe_iphone_over_usb` helper only reads a screenshot from a trusted USB device. It does not enable input.
+On iOS use `IphoneConfig::on_phone(port, record)` with a host-managed loopback VPN.
+
+On a Mac or Linux computer, `observe_iphone_over_usb` reads a screenshot from a trusted USB device. It does not enable input. This helper is unavailable on iOS, visionOS and Windows.
 
 ## Authorize an action
 
