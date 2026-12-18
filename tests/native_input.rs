@@ -14,9 +14,10 @@ mod native_input_tests {
     }
 
     #[test]
-    fn capabilities_expose_all_actions() {
+    fn capabilities_gate_input_actions_on_accessibility() {
         let executor = NativeExecutor::default();
         let caps = executor.capabilities().expect("capabilities");
+        let accessible = caps.permissions["accessibility"];
         let expected = [
             "invoke",
             "set_value",
@@ -29,17 +30,17 @@ mod native_input_tests {
             "scroll",
         ];
         for action in &expected {
-            assert!(
+            assert_eq!(
                 caps.supported_actions.iter().any(|a| a == action),
-                "missing action: {action}"
+                accessible,
+                "accessibility gate for {action}"
+            );
+            assert_eq!(
+                caps.action_capabilities.iter().any(|a| a.action == *action),
+                accessible,
+                "delivery facts for {action}"
             );
         }
-        assert!(
-            caps.permissions
-                .get("accessibility")
-                .copied()
-                .unwrap_or(false)
-        );
     }
 
     #[test]

@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -865,24 +864,30 @@ fn win_hotkey(_keys: &[&str]) -> Result<(), NativeError> {
         }
     };
 
-    for vk in &modifier_vks {
-        let _ = unsafe {
-            SendInput(
-                &[make_keybd(*vk, KEYBD_EVENT_FLAGS::default())],
-                std::mem::size_of::<INPUT>() as i32,
-            )
-        };
+    let mut inputs = Vec::with_capacity(2 * (modifier_vks.len() + 1));
+    for vk in modifier_vks.iter().chain([&action_vk]) {
+        inputs.push(make_keybd(*vk, KEYBD_EVENT_FLAGS::default()));
     }
-    let down = make_keybd(action_vk, KEYBD_EVENT_FLAGS::default());
-    let up = make_keybd(action_vk, KEYEVENTF_KEYUP);
-    let _ = unsafe { SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32) };
-    for vk in modifier_vks.iter().rev() {
-        let _ = unsafe {
-            SendInput(
-                &[make_keybd(*vk, KEYEVENTF_KEYUP)],
-                std::mem::size_of::<INPUT>() as i32,
-            )
-        };
+    for vk in modifier_vks.iter().chain([&action_vk]).rev() {
+        inputs.push(make_keybd(*vk, KEYEVENTF_KEYUP));
+    }
+    win_send_input(&inputs)
+}
+
+#[cfg(windows)]
+fn win_send_input(
+    inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT],
+) -> Result<(), NativeError> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
+
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    check_input_count(sent, inputs.len())
+}
+
+#[cfg(any(windows, test))]
+fn check_input_count(sent: u32, expected: usize) -> Result<(), NativeError> {
+    if sent as usize != expected {
+        return Err(NativeError);
     }
     Ok(())
 }
@@ -911,7 +916,7 @@ fn windows_scroll(direction: Direction, amount: u32) -> Result<(), NativeError> 
                 },
             },
         };
-        let _ = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+        win_send_input(&[input])?;
     }
     Ok(())
 }
@@ -1142,9 +1147,11 @@ fn persistent_no_yolo(get_env: impl Fn(&str) -> Option<std::ffi::OsString>) -> b
     #[cfg(windows)]
     let _path_guard = match windows_acl::lock_path(&path) {
         Ok(guard) => guard,
-        Err(_) => return false,
+        Err(_) => return true,
     };
-    restriction_file_is_present(&path)
+    // Only definite absence permits global delivery. Invalid markers must not
+    // be followed or treated as regular files by the persistence writer.
+    !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 pub fn global_input_allowed() -> bool {
@@ -1307,8 +1314,7 @@ fn mac_hotkey(_keys: &[&str]) -> Result<(), NativeError> {
             _ => return Err(NativeError),
         }
     }
-    let _ = mac_post_key(code, flags);
-    Ok(())
+    mac_post_key(code, flags)
 }
 
 #[cfg(target_os = "macos")]
@@ -1382,23 +1388,32 @@ fn mac_set_scroll_deltas(event: &core_graphics::event::CGEvent, wheel1: i32, whe
 
 #[cfg(target_os = "macos")]
 fn mac_post_key(code: u16, flags: u64) -> Result<(), NativeError> {
-    use core_graphics::event::CGEvent;
+    let [down, up] = mac_key_events(code, flags, None)?;
+    mac_post_event(&down)?;
+    mac_post_event(&up)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_key_events(
+    code: u16,
+    flags: u64,
+    character: Option<char>,
+) -> Result<[core_graphics::event::CGEvent; 2], NativeError> {
+    use core_graphics::event::{CGEvent, CGEventFlags};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     let source =
         CGEventSource::new(CGEventSourceStateID::CombinedSessionState).map_err(|_| NativeError)?;
-    let event = CGEvent::new_keyboard_event(source.clone(), code, true).map_err(|_| NativeError)?;
-    event.set_flags(core_graphics::event::CGEventFlags::from_bits_truncate(
-        flags,
-    ));
-    mac_post_event(&event)?;
-    let source_up =
-        CGEventSource::new(CGEventSourceStateID::CombinedSessionState).map_err(|_| NativeError)?;
-    let event_up = CGEvent::new_keyboard_event(source_up, code, false).map_err(|_| NativeError)?;
-    event_up.set_flags(core_graphics::event::CGEventFlags::from_bits_truncate(
-        flags,
-    ));
-    mac_post_event(&event_up)?;
-    Ok(())
+    let events = [
+        CGEvent::new_keyboard_event(source.clone(), code, true).map_err(|_| NativeError)?,
+        CGEvent::new_keyboard_event(source, code, false).map_err(|_| NativeError)?,
+    ];
+    for event in &events {
+        event.set_flags(CGEventFlags::from_bits_truncate(flags));
+        if let Some(ch) = character {
+            event.set_string(ch.encode_utf8(&mut [0; 4]));
+        }
+    }
+    Ok(events)
 }
 
 impl NativeRuntime {
@@ -1509,7 +1524,7 @@ impl NativeRuntime {
                     make_keybd(VIRTUAL_KEY(0x41), KEYEVENTF_KEYUP),
                     make_keybd(VK_CONTROL, KEYEVENTF_KEYUP),
                 ];
-                let _ = unsafe { SendInput(&ctrl_a, std::mem::size_of::<INPUT>() as i32) };
+                win_send_input(&ctrl_a)?;
             }
 
             for code_unit in _text.encode_utf16() {
@@ -1537,7 +1552,7 @@ impl NativeRuntime {
                         },
                     },
                 };
-                let _ = unsafe { SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32) };
+                win_send_input(&[down, up])?;
                 if let Some(delay) = _delay_ms {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
                 }
@@ -1548,7 +1563,7 @@ impl NativeRuntime {
                     make_keybd(VK_RETURN, KEYBD_EVENT_FLAGS::default()),
                     make_keybd(VK_RETURN, KEYEVENTF_KEYUP),
                 ];
-                let _ = unsafe { SendInput(&enter, std::mem::size_of::<INPUT>() as i32) };
+                win_send_input(&enter)?;
             }
             return Ok(());
         }
@@ -1561,27 +1576,23 @@ impl NativeRuntime {
             {
                 return Err(NativeError);
             }
+            let pairs = _text
+                .chars()
+                .map(|ch| mac_key_events(0, 0, Some(ch)))
+                .collect::<Result<Vec<_>, _>>()?;
             if _clear {
-                let _ = mac_post_key(0x00, MAC_FLAG_COMMAND);
+                mac_post_key(0x00, MAC_FLAG_COMMAND)?;
                 std::thread::sleep(std::time::Duration::from_millis(50));
-                let _ = mac_post_key(0x33, 0);
+                mac_post_key(0x33, 0)?;
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            for ch in _text.chars() {
-                if let Some(code) = mac_key_code(ch.to_ascii_lowercase()) {
-                    let needs_shift =
-                        ch.is_ascii_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(ch);
-                    let flags = if needs_shift { MAC_FLAG_SHIFT } else { 0 };
-                    let _ = mac_post_key(code, flags);
-                }
-                if let Some(delay) = _delay_ms {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(12));
-                }
+            for [down, up] in pairs {
+                mac_post_event(&down)?;
+                mac_post_event(&up)?;
+                std::thread::sleep(std::time::Duration::from_millis(_delay_ms.unwrap_or(12)));
             }
             if _press_return {
-                let _ = mac_post_key(0x24, 0);
+                mac_post_key(0x24, 0)?;
             }
             Ok(())
         }
@@ -1630,7 +1641,7 @@ impl NativeRuntime {
                         },
                     },
                 };
-                let _ = unsafe { SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32) };
+                win_send_input(&[down, up])?;
             }
             return Ok(());
         }
@@ -1656,7 +1667,7 @@ impl NativeRuntime {
                 {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
                 }
-                let _ = mac_post_key(code, 0);
+                mac_post_key(code, 0)?;
             }
             Ok(())
         }
@@ -1732,8 +1743,7 @@ impl NativeRuntime {
                 make_keybd(VIRTUAL_KEY(0x56), KEYEVENTF_KEYUP),
                 make_keybd(VK_CONTROL, KEYEVENTF_KEYUP),
             ];
-            let _ = unsafe { SendInput(&ctrl_v, std::mem::size_of::<INPUT>() as i32) };
-            return Ok(());
+            return win_send_input(&ctrl_v);
         }
         #[cfg(target_os = "macos")]
         {
@@ -1744,22 +1754,22 @@ impl NativeRuntime {
             {
                 return Err(NativeError);
             }
-            let status = secure_command("pbcopy")?
+            let [down, up] = mac_key_events(0x09, MAC_FLAG_COMMAND, None)?;
+            let mut child = secure_command("pbcopy")?
                 .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
                 .spawn()
-                .and_then(|mut child| {
-                    use std::io::Write;
-                    if let Some(ref mut stdin) = child.stdin {
-                        let _ = stdin.write_all(_text.as_bytes());
-                    }
-                    child.wait()
-                })
                 .map_err(|_| NativeError)?;
-            if !status.success() {
+            let written = child
+                .stdin
+                .take()
+                .is_some_and(|mut stdin| stdin.write_all(_text.as_bytes()).is_ok());
+            let status = child.wait().map_err(|_| NativeError)?;
+            if !written || !status.success() {
                 return Err(NativeError);
             }
-            let _ = mac_post_key(0x09, MAC_FLAG_COMMAND);
-            Ok(())
+            mac_post_event(&down)?;
+            mac_post_event(&up)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         Err(NativeError)
@@ -1996,12 +2006,13 @@ fn native_target_content_hash(point: &NativePoint) -> Result<String, NativeError
         }
         Err(NativeError)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
-        let _ = point;
-        return Err(NativeError);
+        // These backends capture the entire desktop, not a cropped region.
+        // Resolution separately checks the original snapshot and display bounds.
+        hash_serializable(&(point, native_screen_content_hash()?)).map_err(|_| NativeError)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = point;
         Err(NativeError)
@@ -4450,7 +4461,6 @@ impl<E: Executor> Engine<E> {
         let _operation_guard = self
             .ledger
             .execution_lock(Some((cancellation, effect_deadline_at_ms)))?;
-        self.ledger.repair_tail()?;
         match self
             .ledger
             .claim(request, &action_hash, session_isolation)?
@@ -5068,9 +5078,15 @@ impl NativeExecutor {
                 });
             }
         }
-        let session = linux_input::session_type();
-        if session == "x11" || session == "wayland" {
-            for action in ["click", "type_text", "press", "paste", "hotkey", "move"] {
+        if linux_input::session_type() == "x11" {
+            let mut actions = vec!["click", "move"];
+            if has_accessibility && has_display_geometry && has_private_state {
+                actions.extend(["type_text", "press", "hotkey", "scroll"]);
+                if linux_input::paste_available() {
+                    actions.push("paste");
+                }
+            }
+            for action in actions {
                 supported_actions.push(action.to_string());
                 action_capabilities.push(ActionCapability {
                     action: action.to_string(),
@@ -5078,12 +5094,6 @@ impl NativeExecutor {
                     background_support: BackgroundSupport::Unavailable,
                 });
             }
-            supported_actions.push("scroll".to_string());
-            action_capabilities.push(ActionCapability {
-                action: "scroll".to_string(),
-                delivery_route: DeliveryRoute::Pointer,
-                background_support: BackgroundSupport::Unavailable,
-            });
         }
         Ok(Capabilities {
             platform: "linux".to_string(),
@@ -5144,6 +5154,7 @@ impl NativeExecutor {
                     "invoke" | "set_value" | "select_text" | "perform_secondary_action" => {
                         DeliveryRoute::TargetAddressed
                     }
+                    "scroll" if cfg!(windows) => DeliveryRoute::TargetAddressed,
                     "scroll" | "type_text" | "press" | "paste" | "hotkey" => {
                         native_pointer_delivery_route()
                     }
@@ -5153,6 +5164,7 @@ impl NativeExecutor {
                     "invoke" | "set_value" | "select_text" | "perform_secondary_action" => {
                         BackgroundSupport::Guarded
                     }
+                    "scroll" if cfg!(windows) => BackgroundSupport::Guarded,
                     "scroll" | "type_text" | "press" | "paste" | "hotkey"
                         if native_pointer_delivery_route() == DeliveryRoute::PerProcessEvent =>
                     {
@@ -5411,10 +5423,11 @@ impl NativeExecutor {
                     | Action::Hotkey { .. }
                     | Action::Scroll { .. }
             ) {
-                let focused = backend_ref
-                    .focused_target(cancellation, deadline_at_ms)
-                    .map_err(|_| no_effect("focused target changed"))?;
-                if focused != *target {
+                if backend_ref
+                    .require_focus(target, cancellation, deadline_at_ms)
+                    .is_err()
+                {
+                    Self::check_before_effect(cancellation, deadline_at_ms)?;
                     return Err(no_effect("semantic target is not focused"));
                 }
                 drop(backend);
@@ -5442,13 +5455,8 @@ impl NativeExecutor {
                     | Action::Press { .. }
                     | Action::Paste { .. }
                     | Action::Hotkey { .. }
-                    | Action::Scroll { .. }
             ) {
-                let focused = windows_uia::focused_target(cancellation, deadline_at_ms)
-                    .map_err(|_| no_effect("focused target changed"))?;
-                if focused != *target {
-                    return Err(no_effect("semantic target is not focused"));
-                }
+                windows_uia::require_focus(target, cancellation, deadline_at_ms)?;
                 return self.dispatch_native_input(
                     action,
                     NativeInputTarget::FocusValidatedSemantic,
@@ -5971,6 +5979,14 @@ impl NativeExecutor {
         Ok(())
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    fn preflight_input_text(text: &str) -> Result<(), DispatchError> {
+        if text.contains('\0') {
+            return Err(no_effect("native text cannot contain NUL"));
+        }
+        Ok(())
+    }
+
     fn dispatch_type_text(
         &self,
         text: &str,
@@ -5984,8 +6000,11 @@ impl NativeExecutor {
         {
             return Err(no_effect("type action parameters are invalid"));
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        Self::preflight_input_text(text)?;
         let mut effect_started = false;
         if clear {
+            Self::check_before_effect(cancellation, deadline_at_ms)?;
             self.runtime
                 .type_text("", true, false, None, None)
                 .map_err(ambiguous_dispatch)?;
@@ -6013,6 +6032,12 @@ impl NativeExecutor {
             }
         }
         if !chunk.is_empty() {
+            Self::check_partial_dispatch(
+                u32::from(effect_started),
+                cancellation,
+                deadline_at_ms,
+                "type action interrupted after partial dispatch",
+            )?;
             self.runtime
                 .type_text(&chunk, false, false, delay_ms, None)
                 .map_err(ambiguous_dispatch)?;
@@ -6532,9 +6557,15 @@ impl NativeExecutor {
                     }
                 });
             }
-            Action::Paste { text } => self.runtime.paste(text),
+            Action::Paste { text } => {
+                Self::check_before_effect(cancellation, deadline_at_ms)?;
+                #[cfg(any(windows, target_os = "macos"))]
+                Self::preflight_input_text(text)?;
+                self.runtime.paste(text)
+            }
             Action::Hotkey { keys } => {
                 let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
+                Self::check_before_effect(cancellation, deadline_at_ms)?;
                 self.runtime.hotkey(&keys)
             }
             Action::Scroll { direction, amount } => {
@@ -6747,16 +6778,10 @@ impl OperationLedger {
     }
 
     fn trajectory_lock(&self) -> Result<LedgerLock, ProtocolError> {
-        acquire_ledger_lock(&self.path.with_extension("trajectory.lock"), None)
-    }
-
-    fn repair_tail(&self) -> Result<(), ProtocolError> {
-        #[cfg(windows)]
-        let _path_guard = windows_acl::lock_path(&self.path)?;
-        repair_jsonl_tail::<LedgerRecord>(
-            &self.path,
-            "ledger contains an invalid non-terminal record",
-        )
+        // Trajectory is best effort; never hold the execution lock waiting for it.
+        let file = open_ledger_lock(&self.path.with_extension("trajectory.lock"))?;
+        file.try_lock().map_err(std::io::Error::from)?;
+        Ok(LedgerLock(file))
     }
 
     fn claim(
@@ -6765,36 +6790,33 @@ impl OperationLedger {
         action_hash: &str,
         session_isolation: SessionIsolation,
     ) -> Result<ClaimResult, ProtocolError> {
-        let records = self.records()?;
         let mut claim = None;
         let mut terminal = None;
-        for record in records {
-            match record {
-                LedgerRecord::Claim {
-                    operation_id,
+        self.scan_and_repair(|record| match record {
+            LedgerRecord::Claim {
+                operation_id,
+                action_hash,
+                action_name,
+                delivery_route,
+                session_isolation,
+                interaction_mode,
+                ..
+            } if operation_id == request.operation_id => {
+                claim = Some((
                     action_hash,
                     action_name,
                     delivery_route,
                     session_isolation,
                     interaction_mode,
-                    ..
-                } if operation_id == request.operation_id => {
-                    claim = Some((
-                        action_hash,
-                        action_name,
-                        delivery_route,
-                        session_isolation,
-                        interaction_mode,
-                    ));
-                }
-                LedgerRecord::Terminal { acknowledgement }
-                    if acknowledgement.operation_id == request.operation_id =>
-                {
-                    terminal = Some(acknowledgement)
-                }
-                _ => {}
+                ));
             }
-        }
+            LedgerRecord::Terminal { acknowledgement }
+                if acknowledgement.operation_id == request.operation_id =>
+            {
+                terminal = Some(acknowledgement)
+            }
+            _ => {}
+        })?;
         if let Some((
             existing_hash,
             action_name,
@@ -6841,7 +6863,7 @@ impl OperationLedger {
         }
         let acknowledgement = persistence_unknown_ack(acknowledgement);
         let _ = self
-            .repair_tail()
+            .scan_and_repair(|_| {})
             .and_then(|()| self.finish(&acknowledgement));
         acknowledgement
     }
@@ -6875,37 +6897,34 @@ impl OperationLedger {
         outcomes: &dyn OutcomeLedger,
     ) -> Result<Option<ActionAck>, ProtocolError> {
         let _guard = self.execution_lock(None)?;
-        self.repair_tail()?;
         let mut claim = None;
         let mut terminal = None;
-        for record in self.records()? {
-            match record {
-                LedgerRecord::Claim {
-                    operation_id: claimed_operation_id,
+        self.scan_and_repair(|record| match record {
+            LedgerRecord::Claim {
+                operation_id: claimed_operation_id,
+                action_hash,
+                claimed_at_ms,
+                action_name,
+                delivery_route,
+                session_isolation,
+                interaction_mode,
+            } if claimed_operation_id == operation_id => {
+                claim = Some((
                     action_hash,
                     claimed_at_ms,
                     action_name,
                     delivery_route,
                     session_isolation,
                     interaction_mode,
-                } if claimed_operation_id == operation_id => {
-                    claim = Some((
-                        action_hash,
-                        claimed_at_ms,
-                        action_name,
-                        delivery_route,
-                        session_isolation,
-                        interaction_mode,
-                    ));
-                }
-                LedgerRecord::Terminal { acknowledgement }
-                    if acknowledgement.operation_id == operation_id =>
-                {
-                    terminal = Some(*acknowledgement);
-                }
-                _ => {}
+                ));
             }
-        }
+            LedgerRecord::Terminal { acknowledgement }
+                if acknowledgement.operation_id == operation_id =>
+            {
+                terminal = Some(*acknowledgement);
+            }
+            _ => {}
+        })?;
         if let Some(mut acknowledgement) = terminal {
             self.reconcile_interrupted(&mut acknowledgement, outcomes)?;
             return Ok(Some(acknowledgement));
@@ -6945,29 +6964,39 @@ impl OperationLedger {
         Ok(Some(acknowledgement))
     }
 
-    fn records(&self) -> Result<Vec<LedgerRecord>, ProtocolError> {
+    fn scan_and_repair(&self, mut visit: impl FnMut(LedgerRecord)) -> Result<(), ProtocolError> {
         #[cfg(windows)]
         let _path_guard = windows_acl::lock_path(&self.path)?;
-        let file = match private_open_options().read(true).open(&self.path) {
+        let file = match private_open_options()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+        {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
         restrict_file(&file)?;
-        let mut lines = BufReader::new(file).lines().peekable();
-        let mut records = Vec::new();
-        while let Some(line) = lines.next() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
+        let mut reader = BufReader::new(&file);
+        let mut line = Vec::new();
+        let mut durable_len = 0;
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            if line.last() != Some(&b'\n') {
+                file.set_len(durable_len)?;
+                file.sync_all()?;
+                break;
             }
-            match serde_json::from_str(&line) {
-                Ok(record) => records.push(record),
-                Err(_) if lines.peek().is_none() => break,
-                Err(error) => return Err(error.into()),
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                visit(serde_json::from_slice(&line).map_err(|_| {
+                    ProtocolError::InvalidRequest(
+                        "ledger contains an invalid non-terminal record".to_string(),
+                    )
+                })?);
             }
+            durable_len += line.len() as u64;
+            line.clear();
         }
-        Ok(records)
+        Ok(())
     }
 
     fn append(&self, record: &LedgerRecord) -> Result<(), ProtocolError> {
@@ -7001,7 +7030,7 @@ impl OperationLedger {
         }
         #[cfg(windows)]
         let _path_guard = windows_acl::lock_path(&path)?;
-        repair_jsonl_tail::<Value>(&path, "trajectory contains an invalid non-terminal record")?;
+        repair_trajectory_tail(&path)?;
         let terminal_kind = match &acknowledgement.state {
             AckState::Accepted => "accepted",
             AckState::Executing => "executing",
@@ -7038,10 +7067,7 @@ impl OperationLedger {
     }
 }
 
-fn acquire_ledger_lock(
-    path: &Path,
-    boundary: Option<(&CancellationToken, i64)>,
-) -> Result<LedgerLock, ProtocolError> {
+fn open_ledger_lock(path: &Path) -> Result<File, ProtocolError> {
     require_private_storage()?;
     if let Some(parent) = path.parent() {
         ensure_directory(parent, false)?;
@@ -7059,6 +7085,14 @@ fn acquire_ledger_lock(
     if !existed {
         sync_parent(path)?;
     }
+    Ok(file)
+}
+
+fn acquire_ledger_lock(
+    path: &Path,
+    boundary: Option<(&CancellationToken, i64)>,
+) -> Result<LedgerLock, ProtocolError> {
+    let file = open_ledger_lock(path)?;
     if let Some((cancellation, deadline_at_ms)) = boundary {
         loop {
             match file.try_lock() {
@@ -7081,45 +7115,28 @@ fn acquire_ledger_lock(
     Ok(LedgerLock(file))
 }
 
-fn repair_jsonl_tail<T: DeserializeOwned>(
-    path: &Path,
-    invalid_record_message: &str,
-) -> Result<(), ProtocolError> {
+fn repair_trajectory_tail(path: &Path) -> Result<(), ProtocolError> {
+    use std::io::{Seek, SeekFrom};
+
     let mut file = match private_open_options().read(true).write(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     restrict_file(&file)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let durable_len = if bytes.last() == Some(&b'\n') {
-        bytes.len()
-    } else {
-        bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |index| index + 1)
+    // Only the fixed-size, redacted last entry can be torn during append.
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(4096);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = vec![0; (len - start) as usize];
+    file.read_exact(&mut tail)?;
+    let durable_len = match tail.iter().rposition(|byte| *byte == b'\n') {
+        Some(index) => start + index as u64 + 1,
+        None if start == 0 => 0,
+        None => return Err(ProtocolError::Ledger("invalid trajectory tail".to_string())),
     };
-    let mut offset = 0;
-    let truncate_at = durable_len;
-    while offset < durable_len {
-        let end = offset
-            + bytes[offset..durable_len]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .unwrap_or(durable_len - offset)
-            + 1;
-        let line = &bytes[offset..end - 1];
-        if !line.iter().all(u8::is_ascii_whitespace) && serde_json::from_slice::<T>(line).is_err() {
-            return Err(ProtocolError::InvalidRequest(
-                invalid_record_message.to_string(),
-            ));
-        }
-        offset = end;
-    }
-    if truncate_at != bytes.len() {
-        file.set_len(truncate_at as u64)?;
+    if durable_len != len {
+        file.set_len(durable_len)?;
         file.sync_all()?;
     }
     Ok(())
@@ -8873,6 +8890,74 @@ mod tests {
         assert_ne!(hash5, hash6);
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn input_guard_preflights_entire_text_before_clear_or_paste() {
+        let mut text = "🦀!".repeat(65);
+        assert!(super::NativeExecutor::preflight_input_text(&text).is_ok());
+        text.push('\0');
+        let error = super::NativeExecutor::preflight_input_text(&text).unwrap_err();
+        assert!(matches!(error.effect, super::EffectKnowledge::NoEffect));
+    }
+
+    #[test]
+    fn input_guard_short_send_has_unknown_outcome() {
+        for sent in 0..4 {
+            let error = super::check_input_count(sent, 4).unwrap_err();
+            assert!(matches!(
+                super::ambiguous_dispatch(error).effect,
+                super::EffectKnowledge::Unknown
+            ));
+        }
+        assert!(super::check_input_count(4, 4).is_ok());
+    }
+
+    #[test]
+    fn input_guard_invalid_marker_or_unreadable_path_denies_global_delivery() {
+        let root = tempfile::tempdir().unwrap();
+        let get_env = |key: &str| {
+            matches!(key, "XDG_STATE_HOME" | "LOCALAPPDATA")
+                .then(|| root.path().as_os_str().to_owned())
+        };
+        let marker = super::no_yolo_path(get_env);
+        let parent = marker.parent().unwrap();
+        std::fs::write(parent, []).unwrap();
+        assert!(!super::global_input_allowed_with_env(get_env));
+        std::fs::remove_file(parent).unwrap();
+        std::fs::create_dir_all(&marker).unwrap();
+        assert!(!super::global_input_allowed_with_env(get_env));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn input_guard_mac_events_preserve_unicode_without_posting() {
+        use foreign_types::ForeignType;
+
+        unsafe extern "C" {
+            fn CGEventKeyboardGetUnicodeString(
+                event: *const std::ffi::c_void,
+                capacity: usize,
+                length: *mut usize,
+                buffer: *mut u16,
+            );
+        }
+        for ch in "!?@é語🦀".chars() {
+            for event in super::mac_key_events(0, 0, Some(ch)).unwrap() {
+                let mut units = [0; 2];
+                let mut length = 0;
+                unsafe {
+                    CGEventKeyboardGetUnicodeString(
+                        event.as_ptr().cast(),
+                        units.len(),
+                        &mut length,
+                        units.as_mut_ptr(),
+                    );
+                }
+                assert!(units[..length] == *ch.encode_utf16(&mut [0; 2]));
+            }
+        }
+    }
+
     #[test]
     fn global_input_is_allowed_unless_no_yolo() {
         let get_env = |_k: &str| None;
@@ -10057,6 +10142,23 @@ mod tests {
     }
 
     #[test]
+    fn contended_trajectory_lock_skips_logging() {
+        let directory = tempfile::tempdir().unwrap();
+        super::restrict_directory(directory.path()).unwrap();
+        let ledger = OperationLedger::new(directory.path().join("ledger.jsonl"));
+        let held = ledger.trajectory_lock().unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let release = std::thread::spawn(move || {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+            drop(held);
+        });
+        assert!(ledger.trajectory_lock().is_err());
+        done.send(()).unwrap();
+        release.join().unwrap();
+        assert!(ledger.trajectory_lock().is_ok());
+    }
+
+    #[test]
     fn torn_trajectory_tail_is_repaired_before_append() {
         use std::io::Write;
 
@@ -10101,7 +10203,7 @@ mod tests {
         std::fs::write(&ledger.path, b"{\"kind\":\"claim\"\n").unwrap();
 
         assert!(matches!(
-            ledger.repair_tail(),
+            ledger.scan_and_repair(|_| {}),
             Err(super::ProtocolError::InvalidRequest(_))
         ));
         assert_eq!(

@@ -535,6 +535,28 @@ pub(crate) fn focused_target(
         .map_err(|_| ProtocolError::StaleTarget("focused target changed".to_string()))
 }
 
+pub(crate) fn require_focus(
+    target: &SemanticTargetRef,
+    cancellation: &CancellationToken,
+    deadline_at_ms: i64,
+) -> Result<(), DispatchError> {
+    let (automation, _, state, _) = resolve(target, cancellation, deadline_at_ms)?;
+    let focused = focused_identity(&automation.client, cancellation, deadline_at_ms)
+        .map_err(|_| before_effect_error(cancellation, deadline_at_ms, "focused target changed"))?;
+    check_effect_boundary(cancellation, deadline_at_ms)?;
+    if !focus_matches_foreground(
+        unsafe { GetForegroundWindow() },
+        state.process_id,
+        &state.process_generation,
+        &focused,
+    ) || focused.runtime_id != state.runtime_id
+        || focused.fingerprint_hash != target.fingerprint_hash
+    {
+        return Err(no_effect("semantic target is not focused"));
+    }
+    Ok(())
+}
+
 fn snapshot_window(
     record: SurfaceRecord,
     cancellation: &CancellationToken,

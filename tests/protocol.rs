@@ -1186,21 +1186,10 @@ fn native_executor_observe_coordinates() {
 fn coordinate_capture_requires_a_capture_backend() {
     let executor = NativeExecutor::default();
     let capabilities = executor.capabilities().expect("capabilities");
-    if cfg!(target_os = "linux")
-        && std::env::var("DISPLAY").is_err()
-        && std::env::var("WAYLAND_DISPLAY").is_err()
-    {
-        // No desktop session on CI — capabilities may be empty.
-        return;
-    }
-    let coordinate_capture = capabilities
-        .permissions
-        .get("coordinate_capture")
-        .copied()
-        .expect("coordinate capture permission");
-    assert!(
-        !coordinate_capture || cfg!(all(target_os = "macos", feature = "screencapturekit")),
-        "coordinate capture requires a capture backend"
+    assert_eq!(
+        capabilities.permissions["coordinate_capture"],
+        cfg!(all(target_os = "macos", feature = "screencapturekit"))
+            && capabilities.permissions["screen_recording"]
     );
 }
 

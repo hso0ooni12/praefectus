@@ -63,7 +63,7 @@ mod live_macos_tests {
     }
 
     #[test]
-    fn mac_capabilities_reports_all_actions() {
+    fn mac_capabilities_gate_input_actions_on_accessibility() {
         let output = Command::new(env!("CARGO_BIN_EXE_praefectus"))
             .args(["capabilities"])
             .output()
@@ -77,26 +77,26 @@ mod live_macos_tests {
 
         let actions = data["supported_actions"].as_array().unwrap();
         let action_names: Vec<&str> = actions.iter().map(|a| a.as_str().unwrap()).collect();
-        eprintln!("supported actions: {action_names:?}");
+        let accessible = data["permissions"]["accessibility"].as_bool().unwrap();
+        for unsupported in ["application", "click", "drag", "move"] {
+            assert!(!action_names.contains(&unsupported));
+        }
         for expected in &[
             "invoke",
             "set_value",
-            "click",
+            "select_text",
+            "perform_secondary_action",
             "type_text",
             "press",
             "paste",
             "hotkey",
-            "move",
             "scroll",
         ] {
-            assert!(
+            assert_eq!(
                 action_names.contains(expected),
-                "missing action: {expected}"
+                accessible,
+                "accessibility gate for {expected}"
             );
         }
-
-        let perms = data["permissions"].as_object().unwrap();
-        eprintln!("permissions: {perms:?}");
-        assert_eq!(perms["accessibility"], true);
     }
 }

@@ -855,6 +855,7 @@ fn native_click_is_never_unverified_success() {
 #[test]
 fn native_executor_refuses_new_actions_without_a_fenced_target() {
     let native = NativeExecutor::default();
+    let capabilities = native.capabilities().expect("capabilities");
     for action in [
         Action::Drag {
             to: coordinate_target(),
@@ -888,14 +889,14 @@ fn native_executor_refuses_new_actions_without_a_fenced_target() {
             "{} must be refused by the fence before any capability lookup",
             action_name(&action)
         );
-        assert!(
-            native
-                .capabilities()
-                .expect("capabilities")
+        assert_eq!(
+            capabilities
                 .supported_actions
                 .iter()
-                .all(|supported| supported != action_name(&action))
-                || cfg!(target_os = "macos")
+                .any(|supported| supported == action_name(&action)),
+            cfg!(target_os = "macos") && capabilities.permissions["accessibility"],
+            "{}",
+            action_name(&action)
         );
     }
 }

@@ -193,10 +193,8 @@ fn execute_input<E: praefectus::Executor + 'static>(
             | Action::SetValue { .. }
             | Action::TypeText { .. }
             | Action::Press { .. }
-            | Action::Click { .. }
             | Action::Hotkey { .. }
             | Action::Paste { .. }
-            | Action::Move
             | Action::Scroll { .. }
             | Action::SelectText { .. }
             | Action::PerformSecondaryAction { .. }
@@ -322,14 +320,34 @@ fn run_capabilities(
         return Err(usage("capabilities does not accept positional arguments"));
     }
     let engine = Engine::new(NativeExecutor::default(), ledger, DenyAuthority);
-    Ok((
-        serialize(
-            engine
-                .capabilities()
-                .map_err(|error| protocol("protocol_error", error))?,
-        )?,
-        0,
-    ))
+    let mut capabilities = engine
+        .capabilities()
+        .map_err(|error| protocol("protocol_error", error))?;
+    retain_element_actions(&mut capabilities);
+    Ok((serialize(capabilities)?, 0))
+}
+
+fn retain_element_actions(capabilities: &mut praefectus::Capabilities) {
+    let supported = |name: &str| {
+        matches!(
+            name,
+            "invoke"
+                | "set_value"
+                | "type_text"
+                | "press"
+                | "hotkey"
+                | "paste"
+                | "scroll"
+                | "select_text"
+                | "perform_secondary_action"
+        )
+    };
+    capabilities
+        .supported_actions
+        .retain(|name| supported(name));
+    capabilities
+        .action_capabilities
+        .retain(|fact| supported(&fact.action));
 }
 
 fn run_observe(positional: Vec<&str>) -> Result<(serde_json::Value, u8), CliError> {
@@ -585,6 +603,54 @@ mod tests {
             action: Action::Invoke,
             verification: Some(verification),
             interaction_mode: None,
+        }
+    }
+
+    #[test]
+    fn element_cli_neither_advertises_nor_accepts_coordinate_input() {
+        use praefectus::Executor;
+        let observation = observation();
+        let expected = observation.target("e1").unwrap();
+        let mut caps = TestExecutor {
+            expected: expected.clone(),
+        }
+        .capabilities()
+        .unwrap();
+        for name in ["click", "move", "drag", "application"] {
+            caps.supported_actions.push(name.into());
+            caps.action_capabilities.push(ActionCapability {
+                action: name.into(),
+                delivery_route: DeliveryRoute::Pointer,
+                background_support: BackgroundSupport::Unavailable,
+            });
+        }
+        retain_element_actions(&mut caps);
+        assert_eq!(caps.supported_actions, ["invoke"]);
+        assert_eq!(caps.action_capabilities.len(), 1);
+        assert_eq!(caps.action_capabilities[0].action, "invoke");
+
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = directory.path().join("state").join("ledger");
+        for action in [
+            Action::Click {
+                button: praefectus::MouseButton::Left,
+                count: 1,
+                allow_coordinate_fallback: true,
+            },
+            Action::Move,
+        ] {
+            let mut request = input(observation.clone(), VerificationPolicy::None);
+            request.action = action;
+            let error = execute_input(
+                request,
+                ledger.clone(),
+                TestExecutor {
+                    expected: expected.clone(),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.exit, EXIT_USAGE);
+            assert!(!ledger.exists());
         }
     }
 

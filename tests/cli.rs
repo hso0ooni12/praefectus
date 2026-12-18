@@ -103,14 +103,20 @@ fn capabilities_and_status_reject_extra_or_unknown_arguments() {
 
 #[test]
 fn success_uses_the_stable_json_envelope() {
-    let output = run(&["capabilities"], "");
-    assert_eq!(output.status.code(), Some(0));
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("JSON success envelope");
-    assert_eq!(value["ok"], true);
-    assert!(value["data"].is_object());
-    assert_eq!(value["data"]["session_isolation"], "shared_desktop");
-    assert_eq!(value["data"]["permissions"]["global_input"], true);
+    for (setting, allowed) in [("0", false), ("1", true)] {
+        let env = [(
+            "PRAEFECTUS_ALLOW_GLOBAL_INPUT",
+            Some(std::path::Path::new(setting)),
+        )];
+        let output = run_with_env(&["capabilities"], "", &env);
+        assert_eq!(output.status.code(), Some(0));
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON success envelope");
+        assert_eq!(value["ok"], true);
+        assert!(value["data"].is_object());
+        assert_eq!(value["data"]["session_isolation"], "shared_desktop");
+        assert_eq!(value["data"]["permissions"]["global_input"], allowed);
+    }
 }
 
 #[test]

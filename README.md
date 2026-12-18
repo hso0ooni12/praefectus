@@ -74,7 +74,7 @@ Check `supported_actions` for `click`, `type_text`, `press`, `paste`, `hotkey`, 
 - macOS supports `select_text` with range readback and `perform_secondary_action` for allowlisted actions the live element still advertises. The latter excludes the activation action and applies the same checks as `invoke` to activation equivalents. Scrolling uses the accessibility page-scroll action when available and a per-process wheel event otherwise. Both report the per-process route.
 - Only the macOS native backend advertises `drag`. It requires two fenced coordinate targets, both bound by the action hash. The CLI accepts element tags, not coordinate targets, so use the library for drag.
 - Windows supports one-step semantic scrolling when UIA reports the matching scroll pattern.
-- Linux X11 display validation requires an authenticated native Xorg peer, RandR topology, and no XWAYLAND extension. Wayland uses the xdg-desktop-portal RemoteDesktop interface for input and Screenshot for capture.
+- Linux X11 display validation requires an authenticated native Xorg peer, RandR topology, and no XWAYLAND extension. Global input requires XTEST. Wayland supports portal screenshots only. It does not send global input through XWayland.
 
 Every semantic target binds its observation generation and expiry, backend provenance, process identity and generation, window identity, display geometry, opaque element identity, and element fingerprint. Praefectus rejects missing, hidden, disabled, unstable, stale, ambiguous, or mismatched elements. Unix permissions or a protected current-user Windows ACL restrict access to private state.
 

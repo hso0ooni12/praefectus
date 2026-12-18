@@ -793,6 +793,39 @@ impl LinuxAtspiBackend {
         Ok(target)
     }
 
+    pub fn require_focus(
+        &self,
+        target: &SemanticTargetRef,
+        cancellation: &CancellationToken,
+        deadline_at_ms: i64,
+    ) -> Result<(), ProtocolError> {
+        check_observation_boundary(cancellation, deadline_at_ms)?;
+        let topology = self
+            .topology
+            .as_ref()
+            .ok_or_else(desktop_state_unavailable)?;
+        let x11 = topology.desktop_sentinel()?;
+        let focus = self.accessibility_focus_sentinel(&x11, cancellation, deadline_at_ms)?;
+        let (stored, _, sample) = self.resolve_live(target, cancellation, deadline_at_ms, false)?;
+        if focus.window != stored.window
+            || focus.process_id != stored.process_id
+            || focus.process_generation != stored.process_generation
+            || focused_element_id(&stored, &focus.focused)? != &target.element_id
+            || !sample.actionability.visible
+            || !sample.actionability.enabled
+            || !sample.actionability.unambiguous
+            || self.accessibility_focus_sentinel(&x11, cancellation, deadline_at_ms)? != focus
+            || topology.desktop_sentinel()? != x11
+        {
+            return Err(desktop_state_unavailable());
+        }
+        stored
+            .observation
+            .resolve(target, now_ms())
+            .map_err(semantic_error)?;
+        check_observation_boundary(cancellation, deadline_at_ms)
+    }
+
     pub fn list_surfaces(
         &self,
         cancellation: &CancellationToken,
@@ -2913,6 +2946,17 @@ mod tests {
             focused_element_id(&stored, &focused).expect("focused target"),
             &element_id
         );
+        let mut fresh = stored.clone();
+        fresh.observation.observation_id = crate::hash_bytes(b"fresh observation");
+        let fresh_id = opaque_element_id(
+            &fresh.observation.observation_id,
+            &focused.id().expect("object id"),
+        )
+        .unwrap();
+        assert_ne!(fresh_id, element_id);
+        assert!(focused_element_id(&fresh, &focused).is_err());
+        fresh.targets = BTreeMap::from([(fresh_id.clone(), stored.targets[&element_id].clone())]);
+        assert_eq!(focused_element_id(&fresh, &focused).unwrap(), &fresh_id);
         let missing = StoredObject {
             bus_name: ":1.42".to_string(),
             path: "/org/a11y/atspi/accessible/3".to_string(),

@@ -302,6 +302,28 @@ pub struct CdpExecutor<C> {
     latest: RwLock<Option<StoredObservation>>,
 }
 
+struct RemoteObject<'a, C: CdpChannel> {
+    executor: &'a CdpExecutor<C>,
+    id: String,
+}
+
+impl<C: CdpChannel> Drop for RemoteObject<'_, C> {
+    fn drop(&mut self) {
+        // Cleanup has its own short budget, even after cancellation. Never retry an effect.
+        let deadline = now_ms().saturating_add(100);
+        if let Ok(mut channel) = self
+            .executor
+            .lock_channel(&CancellationToken::default(), deadline)
+        {
+            let _ = channel.command(
+                "Runtime.releaseObject",
+                json!({"objectId": self.id}),
+                deadline,
+            );
+        }
+    }
+}
+
 impl<C: CdpChannel> CdpExecutor<C> {
     pub fn new(config: CdpConfig, channel: C) -> Result<Self, CdpError> {
         if channel.endpoint() != config.endpoint() || channel.target_id() != config.target_id() {
@@ -465,6 +487,26 @@ impl<C: CdpChannel> CdpExecutor<C> {
         })
     }
 
+    fn lock_channel(
+        &self,
+        cancellation: &CancellationToken,
+        deadline_at_ms: i64,
+    ) -> Result<std::sync::MutexGuard<'_, C>, CdpError> {
+        loop {
+            boundary(cancellation, deadline_at_ms)?;
+            match self.channel.try_lock() {
+                Ok(channel) => {
+                    boundary(cancellation, deadline_at_ms)?;
+                    return Ok(channel);
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(CdpError::Protocol),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(STABILITY_WAIT_SLICE)
+                }
+            }
+        }
+    }
+
     fn command(
         &self,
         cancellation: &CancellationToken,
@@ -472,11 +514,8 @@ impl<C: CdpChannel> CdpExecutor<C> {
         method: &str,
         parameters: Value,
     ) -> Result<Value, CdpError> {
-        boundary(cancellation, deadline_at_ms)?;
         let result = self
-            .channel
-            .lock()
-            .map_err(|_| CdpError::Protocol)?
+            .lock_channel(cancellation, deadline_at_ms)?
             .command(method, parameters, deadline_at_ms)
             .map_err(|_| CdpError::Protocol);
         boundary(cancellation, deadline_at_ms)?;
@@ -500,13 +539,14 @@ impl<C: CdpChannel> CdpExecutor<C> {
         Ok(T::from_stored(node, stored))
     }
 
-    fn current_document_id(&self, deadline_at_ms: i64) -> Result<String, ProtocolError> {
+    fn current_document_id(
+        &self,
+        cancellation: &CancellationToken,
+        deadline_at_ms: i64,
+    ) -> Result<String, ProtocolError> {
         let frame_tree = self
-            .channel
-            .lock()
-            .map_err(|_| backend_error())?
-            .command("Page.getFrameTree", json!({}), deadline_at_ms)
-            .map_err(|_| backend_error())?;
+            .command(cancellation, deadline_at_ms, "Page.getFrameTree", json!({}))
+            .map_err(map_cdp_protocol_error)?;
         let frame = frame_tree
             .pointer("/frameTree/frame")
             .ok_or_else(backend_error)?;
@@ -525,12 +565,12 @@ impl<C: CdpChannel> CdpExecutor<C> {
         &self,
         backend_node_id: u64,
         execution_context_id: u64,
+        cancellation: &CancellationToken,
         deadline_at_ms: i64,
-    ) -> Result<String, ProtocolError> {
+    ) -> Result<RemoteObject<'_, C>, ProtocolError> {
         let response = self
-            .channel
-            .lock()
-            .map_err(|_| backend_error())?
+            .lock_channel(cancellation, deadline_at_ms)
+            .map_err(map_cdp_protocol_error)?
             .command(
                 "DOM.resolveNode",
                 json!({
@@ -540,24 +580,28 @@ impl<C: CdpChannel> CdpExecutor<C> {
                 deadline_at_ms,
             )
             .map_err(|_| backend_error())?;
-        response
+        let id = response
             .pointer("/object/objectId")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
-            .ok_or_else(|| ProtocolError::StaleTarget("browser target changed".to_string()))
+            .ok_or_else(|| ProtocolError::StaleTarget("browser target changed".to_string()))?;
+        let object = RemoteObject { executor: self, id };
+        boundary(cancellation, deadline_at_ms).map_err(map_cdp_protocol_error)?;
+        Ok(object)
     }
 
     fn live_probe(
         &self,
         target: &SemanticTargetRef,
+        cancellation: &CancellationToken,
         deadline_at_ms: i64,
     ) -> Result<LiveProbe, ProtocolError> {
         verify_process(&self.config).map_err(|_| backend_error())?;
         let node: NodeIdentity = self
             .stored_node(target, now_ms())
             .map_err(map_cdp_protocol_error)?;
-        let document_id = self.current_document_id(deadline_at_ms)?;
+        let document_id = self.current_document_id(cancellation, deadline_at_ms)?;
         if document_id != node.document_id {
             return Err(ProtocolError::StaleTarget(
                 "browser document changed".to_string(),
@@ -566,16 +610,16 @@ impl<C: CdpChannel> CdpExecutor<C> {
         let object_id = self.resolve_object(
             node.backend_node_id,
             node.execution_context_id,
+            cancellation,
             deadline_at_ms,
         )?;
         let response = self
-            .channel
-            .lock()
-            .map_err(|_| backend_error())?
             .command(
+                cancellation,
+                deadline_at_ms,
                 "Runtime.callFunctionOn",
                 json!({
-                    "objectId": object_id,
+                    "objectId": object_id.id,
                     "functionDeclaration": if node.protected {
                         PROTECTED_PROBE_FUNCTION
                     } else {
@@ -584,9 +628,8 @@ impl<C: CdpChannel> CdpExecutor<C> {
                     "awaitPromise": true,
                     "returnByValue": true,
                 }),
-                deadline_at_ms,
             )
-            .map_err(|_| backend_error())?;
+            .map_err(map_cdp_protocol_error)?;
         if response.get("exceptionDetails").is_some() {
             return Err(ProtocolError::StaleTarget(
                 "browser target changed".to_string(),
@@ -602,29 +645,29 @@ impl<C: CdpChannel> CdpExecutor<C> {
             ));
         }
         let layout = self
-            .channel
-            .lock()
-            .map_err(|_| backend_error())?
-            .command("Page.getLayoutMetrics", json!({}), deadline_at_ms)
-            .map_err(|_| backend_error())?;
+            .command(
+                cancellation,
+                deadline_at_ms,
+                "Page.getLayoutMetrics",
+                json!({}),
+            )
+            .map_err(map_cdp_protocol_error)?;
         let viewport = layout
             .get("cssVisualViewport")
             .or_else(|| layout.get("visualViewport"))
             .ok_or_else(backend_error)?;
         let display_geometry_hash = semantic_fingerprint(viewport).map_err(|_| backend_error())?;
         let tree = self
-            .channel
-            .lock()
-            .map_err(|_| backend_error())?
             .command(
+                cancellation,
+                deadline_at_ms,
                 "Accessibility.getPartialAXTree",
                 json!({
                     "backendNodeId": node.backend_node_id,
                     "fetchRelatives": false,
                 }),
-                deadline_at_ms,
             )
-            .map_err(|_| backend_error())?;
+            .map_err(map_cdp_protocol_error)?;
         let semantics = live_ax_semantics(&tree, node.backend_node_id)
             .map_err(|_| ProtocolError::StaleTarget("browser target changed".to_string()))?;
         let fingerprint_hash = semantic_fingerprint(&(
@@ -666,7 +709,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
         deadline_at_ms: i64,
     ) -> Result<String, DispatchError> {
         check_effect_boundary(cancellation, deadline_at_ms)?;
-        let result = self.current_document_id(deadline_at_ms);
+        let result = self.current_document_id(cancellation, deadline_at_ms);
         check_effect_boundary(cancellation, deadline_at_ms)?;
         result.map_err(|_| no_effect("browser document is unavailable"))
     }
@@ -677,9 +720,14 @@ impl<C: CdpChannel> CdpExecutor<C> {
         execution_context_id: u64,
         cancellation: &CancellationToken,
         deadline_at_ms: i64,
-    ) -> Result<String, DispatchError> {
+    ) -> Result<RemoteObject<'_, C>, DispatchError> {
         check_effect_boundary(cancellation, deadline_at_ms)?;
-        let result = self.resolve_object(backend_node_id, execution_context_id, deadline_at_ms);
+        let result = self.resolve_object(
+            backend_node_id,
+            execution_context_id,
+            cancellation,
+            deadline_at_ms,
+        );
         check_effect_boundary(cancellation, deadline_at_ms)?;
         result.map_err(|_| no_effect("browser target changed"))
     }
@@ -692,14 +740,13 @@ impl<C: CdpChannel> CdpExecutor<C> {
         deadline_at_ms: i64,
         effect_started: bool,
     ) -> Result<Value, DispatchError> {
+        let channel = self.lock_channel(cancellation, deadline_at_ms);
         if effect_started {
             check_after_effect_boundary(cancellation, deadline_at_ms)?;
         } else {
             check_effect_boundary(cancellation, deadline_at_ms)?;
         }
-        let result = self
-            .channel
-            .lock()
+        let result = channel
             .map_err(|_| {
                 if effect_started {
                     unknown("browser effect outcome is unknown")
@@ -709,7 +756,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
             })?
             .command(method, parameters, deadline_at_ms);
         match result {
-            Ok(value) => Ok(value),
+            Ok(value) => check_after_effect_boundary(cancellation, deadline_at_ms).map(|()| value),
             Err(_) if effect_started => Err(unknown("browser effect outcome is unknown")),
             Err(CdpChannelError::AfterSend) => Err(unknown("browser effect outcome is unknown")),
             Err(CdpChannelError::BeforeSend) => {
@@ -727,11 +774,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
         deadline_at_ms: i64,
     ) -> Result<Value, DispatchError> {
         check_effect_boundary(cancellation, deadline_at_ms)?;
-        let result = self
-            .channel
-            .lock()
-            .map_err(|_| no_effect("browser channel is unavailable"))?
-            .command(method, parameters, deadline_at_ms);
+        let result = self.command(cancellation, deadline_at_ms, method, parameters);
         check_effect_boundary(cancellation, deadline_at_ms)?;
         result.map_err(|_| no_effect("browser target is unavailable"))
     }
@@ -856,7 +899,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
             deadline_at_ms,
         )?;
         let probe = self.probe_object_for_effect(
-            &object_id,
+            &object_id.id,
             EffectProbe {
                 protected: target.protected,
                 reveal_value: false,
@@ -887,7 +930,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
         let response = self.effect_command(
             "Runtime.callFunctionOn",
             json!({
-                "objectId": object_id,
+                "objectId": object_id.id,
                 "functionDeclaration": INVOKE_EFFECT_FUNCTION,
                 "returnByValue": true,
             }),
@@ -927,7 +970,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
         let probe = self.query_for_effect(
             "Runtime.callFunctionOn",
             json!({
-                "objectId": object_id,
+                "objectId": object_id.id,
                 "functionDeclaration": SCROLL_PROBE_FUNCTION,
                 "returnByValue": true,
             }),
@@ -1009,7 +1052,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
         let probe = self.query_for_effect(
             "Runtime.callFunctionOn",
             json!({
-                "objectId": object_id,
+                "objectId": object_id.id,
                 "functionDeclaration": SCROLL_PROBE_FUNCTION,
                 "returnByValue": true,
             }),
@@ -1030,7 +1073,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
         let response = self.effect_command(
             "Runtime.callFunctionOn",
             json!({
-                "objectId": object_id,
+                "objectId": object_id.id,
                 "functionDeclaration": SCROLL_EFFECT_FUNCTION,
                 "arguments": [{"value": axis}, {"value": delta}],
                 "returnByValue": true,
@@ -1095,7 +1138,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
             deadline_at_ms,
         )?;
         let probe = self.probe_object_for_effect(
-            &object_id,
+            &object_id.id,
             EffectProbe {
                 protected: target.protected,
                 reveal_value: false,
@@ -1125,7 +1168,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
         let response = self.effect_command(
             "Runtime.callFunctionOn",
             json!({
-                "objectId": object_id,
+                "objectId": object_id.id,
                 "functionDeclaration": SET_VALUE_EFFECT_FUNCTION,
                 "arguments": [{"value": value}],
                 "returnByValue": true,
@@ -1148,7 +1191,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
         }
         verify_process(&self.config).map_err(|_| unknown("browser effect outcome is unknown"))?;
         let after = self.probe_object_for_effect(
-            &object_id,
+            &object_id.id,
             EffectProbe {
                 protected: target.protected,
                 reveal_value: true,
@@ -1315,7 +1358,7 @@ impl<C: CdpChannel + Send> Executor for CdpExecutor<C> {
                 "browser semantic target required".to_string(),
             ));
         };
-        let probe = self.live_probe(target, deadline_at_ms);
+        let probe = self.live_probe(target, cancellation, deadline_at_ms);
         boundary(cancellation, deadline_at_ms).map_err(map_cdp_protocol_error)?;
         let probe = probe?;
         let latest = self.latest.read().map_err(|_| backend_error())?;
@@ -2426,6 +2469,9 @@ mod tests {
         ) -> Result<Value, CdpChannelError> {
             self.methods.push(method.to_string());
             self.parameters.push(parameters);
+            if method == "Runtime.releaseObject" {
+                return Ok(json!({}));
+            }
             if self.delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(self.delay_ms));
             }
@@ -3317,6 +3363,44 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_resolution_releases_handle_without_probing() {
+        let token = CancellationToken::default();
+        let mut fake = channel();
+        fake.cancellation = Some(token.clone());
+        fake.responses = [Ok(json!({"object":{"objectId":"object-1"}}))].into();
+        let executor = CdpExecutor::new(config(), fake).unwrap();
+        assert!(matches!(
+            executor.resolve_object(1, 1, &token, i64::MAX),
+            Err(ProtocolError::ObservationCancelled)
+        ));
+        let fake = executor.channel.lock().unwrap();
+        assert_eq!(fake.methods, ["DOM.resolveNode", "Runtime.releaseObject"]);
+        assert_eq!(fake.parameters[1], json!({"objectId":"object-1"}));
+    }
+
+    #[test]
+    fn channel_wait_expires_without_sending_an_effect() {
+        let executor = CdpExecutor::new(config(), channel()).unwrap();
+        let held = executor.channel.lock().unwrap();
+        for (started, expected) in [
+            (false, EffectKnowledge::ExpiredBeforeEffect),
+            (true, EffectKnowledge::Unknown),
+        ] {
+            let error = executor
+                .effect_command(
+                    "Runtime.callFunctionOn",
+                    json!({}),
+                    &CancellationToken::default(),
+                    now_ms() + 5,
+                    started,
+                )
+                .unwrap_err();
+            assert_eq!(error.effect, expected);
+        }
+        assert!(held.methods.is_empty());
+    }
+
+    #[test]
     fn target_observation_preserves_cancelled_and_expired_boundaries() {
         let executor = CdpExecutor::new(config(), channel()).expect("executor");
         let observation = executor
@@ -3440,9 +3524,10 @@ mod tests {
                 "Page.getFrameTree",
                 "Accessibility.getPartialAXTree",
                 "Runtime.callFunctionOn",
+                "Runtime.releaseObject",
             ]
         );
-        let effect = channel.parameters.last().expect("effect parameters");
+        let effect = &channel.parameters[channel.parameters.len() - 2];
         assert_eq!(
             effect.get("objectId").and_then(Value::as_str),
             Some("object-1")
@@ -3511,7 +3596,11 @@ mod tests {
             assert_eq!(error.effect, EffectKnowledge::NoEffect);
             assert!(!methods.iter().any(|method| method.starts_with("Input.")));
             assert_ne!(
-                methods.last().map(String::as_str),
+                methods
+                    .iter()
+                    .rev()
+                    .find(|method| *method != "Runtime.releaseObject")
+                    .map(String::as_str),
                 Some("Runtime.callFunctionOn")
             );
         }
@@ -3556,10 +3645,10 @@ mod tests {
                 .any(|method| method == "Target.activateTarget")
         );
         assert_eq!(
-            channel.methods.last().map(String::as_str),
-            Some("Runtime.callFunctionOn")
+            &channel.methods[channel.methods.len() - 2..],
+            ["Runtime.callFunctionOn", "Runtime.releaseObject"]
         );
-        let effect = channel.parameters.last().expect("effect parameters");
+        let effect = &channel.parameters[channel.parameters.len() - 2];
         assert_eq!(
             effect.get("functionDeclaration").and_then(Value::as_str),
             Some(SCROLL_EFFECT_FUNCTION)
@@ -3792,6 +3881,7 @@ mod tests {
                 "Page.getFrameTree",
                 "Accessibility.getPartialAXTree",
                 "Runtime.callFunctionOn",
+                "Runtime.releaseObject",
             ]
         );
     }

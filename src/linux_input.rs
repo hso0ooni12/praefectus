@@ -1,21 +1,17 @@
 #![allow(clippy::collapsible_if)]
 use std::process::Command;
-use std::sync::Mutex;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::protocol::xproto::{
+    BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use crate::{Direction, MouseButton, NativeError, NativePoint};
-
-const PORTAL_DESTINATION: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
-const PORTAL_RD_INTERFACE: &str = "org.freedesktop.portal.RemoteDesktop";
-
-static PORTAL_SESSION: Mutex<Option<(String, zbus::Connection)>> = Mutex::new(None);
 
 fn secure_command(name: &str) -> Result<Command, NativeError> {
     if name.is_empty() || name.contains('/') || name.contains('\0') {
@@ -34,14 +30,46 @@ fn secure_command(name: &str) -> Result<Command, NativeError> {
     Err(NativeError)
 }
 
-pub(crate) fn session_type() -> &'static str {
-    match std::env::var("XDG_SESSION_TYPE") {
-        Ok(v) if v.eq_ignore_ascii_case("wayland") => "wayland",
-        Ok(v) if v.eq_ignore_ascii_case("x11") => "x11",
-        _ if std::env::var_os("WAYLAND_DISPLAY").is_some() => "wayland",
-        _ if std::env::var_os("DISPLAY").is_some() => "x11",
-        _ => "unknown",
+fn display_session() -> &'static str {
+    detect_session(
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var_os("WAYLAND_SOCKET").is_some(),
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
+    )
+}
+
+fn detect_session(kind: Option<&str>, wayland: bool, x11: bool) -> &'static str {
+    if wayland || kind.is_some_and(|v| v.eq_ignore_ascii_case("wayland")) {
+        "wayland"
+    } else if x11 && kind.is_none_or(|v| v.eq_ignore_ascii_case("x11")) {
+        "x11"
+    } else {
+        "unknown"
     }
+}
+
+// Capabilities must only expose sessions where we can actually inject input.
+// Wayland requires portal request responses and an authorized absolute stream.
+pub(crate) fn session_type() -> &'static str {
+    if input_connection().is_ok() {
+        "x11"
+    } else {
+        "unknown"
+    }
+}
+
+fn input_connection() -> Result<(RustConnection, usize), NativeError> {
+    if display_session() != "x11" {
+        return Err(NativeError);
+    }
+    let (connection, screen) = connect_x11()?;
+    connection
+        .xtest_get_version(2, 2)
+        .map_err(|_| NativeError)?
+        .reply()
+        .map_err(|_| NativeError)?;
+    Ok((connection, screen))
 }
 
 // ── X11 connection ──────────────────────────────────────────────────────────
@@ -90,252 +118,69 @@ fn keysym_to_keycode(connection: &RustConnection, keysym: u32) -> Result<u8, Nat
     Err(NativeError)
 }
 
-// ── Portal helpers ──────────────────────────────────────────────────────────
-
-fn portal_connection() -> Result<zbus::Connection, NativeError> {
-    zbus::block_on(zbus::Connection::session()).map_err(|_| NativeError)
-}
-
-fn portal_create_session(connection: &zbus::Connection) -> Result<String, NativeError> {
-    let options: std::collections::HashMap<String, zbus::Variant> =
-        std::collections::HashMap::new();
-    let reply = zbus::block_on(connection.call_method(
-        Some(PORTAL_DESTINATION),
-        PORTAL_PATH,
-        Some(PORTAL_RD_INTERFACE),
-        "CreateSession",
-        &(zbus::Variant::from("token"), options),
-    ))
-    .map_err(|_| NativeError)?;
-    let body = reply.body();
-    let status: u32 = body.deserialize().map_err(|_| NativeError)?;
-    if status != 0 {
-        return Err(NativeError);
-    }
-    let body = reply.body();
-    let (_, results): (u32, std::collections::HashMap<String, zbus::Variant>) =
-        body.deserialize().map_err(|_| NativeError)?;
-    let handle = results.get("session_handle").ok_or(NativeError)?;
-    if let zbus::Variant::Str(s) = handle {
-        Ok(s.to_string())
-    } else {
-        Err(NativeError)
+fn send_event(
+    connection: &RustConnection,
+    root: u32,
+) -> impl FnMut(u8, u8) -> Result<(), NativeError> + '_ {
+    move |kind, detail| {
+        connection
+            .xtest_fake_input(kind, detail, 0, root, 0, 0, 0)
+            .map_err(|_| NativeError)?
+            .check()
+            .map_err(|_| NativeError)
     }
 }
 
-fn portal_authorize(
-    connection: &zbus::Connection,
-    session_handle: &str,
+fn chord(
+    keys: &[u8],
+    mut send: impl FnMut(u8, u8) -> Result<(), NativeError>,
 ) -> Result<(), NativeError> {
-    let mut options: std::collections::HashMap<String, zbus::Variant> =
-        std::collections::HashMap::new();
-    let types = zbus::Variant::U32(1 | 2);
-    options.insert("types".to_string(), types);
-    let reply = zbus::block_on(connection.call_method(
-        Some(PORTAL_DESTINATION),
-        PORTAL_PATH,
-        Some(PORTAL_RD_INTERFACE),
-        "Authorize",
-        &(session_handle, options),
-    ))
-    .map_err(|_| NativeError)?;
-    let status: u32 = reply.body().deserialize().map_err(|_| NativeError)?;
-    if status != 0 {
-        return Err(NativeError);
+    let mut pressed = 0;
+    let mut result = Ok(());
+    for &key in keys {
+        result = send(KEY_PRESS_EVENT, key);
+        if result.is_err() {
+            break;
+        }
+        pressed += 1;
     }
-    Ok(())
-}
-
-fn portal_start(connection: &zbus::Connection, session_handle: &str) -> Result<(), NativeError> {
-    let options: std::collections::HashMap<String, zbus::Variant> =
-        std::collections::HashMap::new();
-    let reply = zbus::block_on(connection.call_method(
-        Some(PORTAL_DESTINATION),
-        PORTAL_PATH,
-        Some(PORTAL_RD_INTERFACE),
-        "Start",
-        &("", session_handle, options),
-    ))
-    .map_err(|_| NativeError)?;
-    let status: u32 = reply.body().deserialize().map_err(|_| NativeError)?;
-    if status != 0 {
-        return Err(NativeError);
+    // Attempt every outstanding release even if a later press or release failed.
+    for &key in keys[..pressed].iter().rev() {
+        result = result.and(send(KEY_RELEASE_EVENT, key));
     }
-    Ok(())
-}
-
-fn ensure_portal_session() -> Result<(String, zbus::Connection), NativeError> {
-    let mut guard = PORTAL_SESSION.lock().map_err(|_| NativeError)?;
-    if let Some((ref handle, ref conn)) = *guard {
-        return Ok((handle.clone(), conn.clone()));
-    }
-    let connection = portal_connection()?;
-    let handle = portal_create_session(&connection)?;
-    portal_authorize(&connection, &handle)?;
-    portal_start(&connection, &handle)?;
-    *guard = Some((handle.clone(), connection.clone()));
-    Ok((handle, connection))
-}
-
-fn portal_notify_pointer_motion(
-    connection: &zbus::Connection,
-    session_handle: &str,
-    dx: f64,
-    dy: f64,
-) -> Result<(), NativeError> {
-    let options: std::collections::HashMap<String, zbus::Variant> =
-        std::collections::HashMap::new();
-    zbus::block_on(connection.call_method(
-        Some(PORTAL_DESTINATION),
-        PORTAL_PATH,
-        Some(PORTAL_RD_INTERFACE),
-        "NotifyPointerMotion",
-        &(session_handle, options, dx, dy),
-    ))
-    .map_err(|_| NativeError)?;
-    Ok(())
-}
-
-fn portal_notify_pointer_button(
-    connection: &zbus::Connection,
-    session_handle: &str,
-    button: u32,
-    state: u32,
-) -> Result<(), NativeError> {
-    let options: std::collections::HashMap<String, zbus::Variant> =
-        std::collections::HashMap::new();
-    zbus::block_on(connection.call_method(
-        Some(PORTAL_DESTINATION),
-        PORTAL_PATH,
-        Some(PORTAL_RD_INTERFACE),
-        "NotifyPointerButton",
-        &(session_handle, options, button, state),
-    ))
-    .map_err(|_| NativeError)?;
-    Ok(())
-}
-
-fn portal_notify_pointer_axis(
-    connection: &zbus::Connection,
-    session_handle: &str,
-    dx: f64,
-    dy: f64,
-) -> Result<(), NativeError> {
-    let options: std::collections::HashMap<String, zbus::Variant> =
-        std::collections::HashMap::new();
-    zbus::block_on(connection.call_method(
-        Some(PORTAL_DESTINATION),
-        PORTAL_PATH,
-        Some(PORTAL_RD_INTERFACE),
-        "NotifyPointerAxis",
-        &(session_handle, options, dx, dy),
-    ))
-    .map_err(|_| NativeError)?;
-    Ok(())
-}
-
-fn portal_notify_keyboard_keysym(
-    connection: &zbus::Connection,
-    session_handle: &str,
-    keysym: u32,
-    state: u32,
-) -> Result<(), NativeError> {
-    let options: std::collections::HashMap<String, zbus::Variant> =
-        std::collections::HashMap::new();
-    zbus::block_on(connection.call_method(
-        Some(PORTAL_DESTINATION),
-        PORTAL_PATH,
-        Some(PORTAL_RD_INTERFACE),
-        "NotifyKeyboardKeysym",
-        &(session_handle, options, keysym as i32, state),
-    ))
-    .map_err(|_| NativeError)?;
-    Ok(())
+    result
 }
 
 // ── public API ──────────────────────────────────────────────────────────────
 
 pub(crate) fn native_click(point: &NativePoint, button: MouseButton) -> Result<(), NativeError> {
-    match session_type() {
-        "x11" => x11_click(point, button),
-        "wayland" => portal_click(button),
-        _ => Err(NativeError),
-    }
-}
-
-fn x11_click(point: &NativePoint, button: MouseButton) -> Result<(), NativeError> {
-    let (connection, screen) = connect_x11()?;
+    let (connection, screen) = input_connection()?;
     let root = connection.setup().roots[screen].root;
     let detail: u8 = match button {
         MouseButton::Left => 1,
         MouseButton::Middle => 2,
         MouseButton::Right => 3,
     };
-    connection
-        .warp_pointer(
-            0u32,
-            root,
-            0i16,
-            0i16,
-            0u16,
-            0u16,
-            point.x as i16,
-            point.y as i16,
-        )
-        .map_err(|_| NativeError)?;
-    connection
-        .xtest_fake_input(4, detail, 0, root, point.x as i16, point.y as i16, 0)
-        .map_err(|_| NativeError)?;
-    connection
-        .xtest_fake_input(5, detail, 0, root, point.x as i16, point.y as i16, 0)
-        .map_err(|_| NativeError)?;
-    connection.flush().map_err(|_| NativeError)?;
-    Ok(())
+    warp(&connection, root, point)?;
+    let mut send = send_event(&connection, root);
+    send(BUTTON_PRESS_EVENT, detail)?;
+    send(BUTTON_RELEASE_EVENT, detail)
 }
 
-fn portal_click(button: MouseButton) -> Result<(), NativeError> {
-    let (session_handle, connection) = ensure_portal_session()?;
-    let evdev_button = match button {
-        MouseButton::Left => 0x110,
-        MouseButton::Right => 0x111,
-        MouseButton::Middle => 0x112,
-    };
-    portal_notify_pointer_button(&connection, &session_handle, evdev_button, 1)?;
-    portal_notify_pointer_button(&connection, &session_handle, evdev_button, 0)?;
-    Ok(())
+fn warp(connection: &RustConnection, root: u32, point: &NativePoint) -> Result<(), NativeError> {
+    let x = i16::try_from(point.x).map_err(|_| NativeError)?;
+    let y = i16::try_from(point.y).map_err(|_| NativeError)?;
+    connection
+        .warp_pointer(0u32, root, 0, 0, 0, 0, x, y)
+        .map_err(|_| NativeError)?
+        .check()
+        .map_err(|_| NativeError)
 }
 
 pub(crate) fn native_move(point: &NativePoint) -> Result<(), NativeError> {
-    match session_type() {
-        "x11" => x11_move(point),
-        "wayland" => portal_move(point),
-        _ => Err(NativeError),
-    }
-}
-
-fn x11_move(point: &NativePoint) -> Result<(), NativeError> {
-    let (connection, screen) = connect_x11()?;
+    let (connection, screen) = input_connection()?;
     let root = connection.setup().roots[screen].root;
-    connection
-        .warp_pointer(
-            0u32,
-            root,
-            0i16,
-            0i16,
-            0u16,
-            0u16,
-            point.x as i16,
-            point.y as i16,
-        )
-        .map_err(|_| NativeError)?;
-    connection.flush().map_err(|_| NativeError)?;
-    Ok(())
-}
-
-fn portal_move(point: &NativePoint) -> Result<(), NativeError> {
-    let (session_handle, connection) = ensure_portal_session()?;
-    portal_notify_pointer_motion(&connection, &session_handle, point.x as f64, point.y as f64)?;
-    Ok(())
+    warp(&connection, root, point)
 }
 
 pub(crate) fn native_type_text(
@@ -347,48 +192,23 @@ pub(crate) fn native_type_text(
     if text.contains('\0') {
         return Err(NativeError);
     }
-    match session_type() {
-        "x11" => x11_type_text(text, clear, press_return, delay_ms),
-        "wayland" => portal_type_text(text, clear, press_return, delay_ms),
-        _ => Err(NativeError),
-    }
-}
-
-fn x11_type_text(
-    text: &str,
-    clear: bool,
-    press_return: bool,
-    delay_ms: Option<u64>,
-) -> Result<(), NativeError> {
     if clear {
-        x11_hotkey(&["ctrl", "a"])?;
+        native_hotkey(&["ctrl", "a"])?;
         std::thread::sleep(std::time::Duration::from_millis(10));
-        x11_press("BackSpace", 1, None)?;
+        native_press("backspace", 1, None)?;
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let (connection, screen) = connect_x11()?;
+    let (connection, screen) = input_connection()?;
     let root = connection.setup().roots[screen].root;
     for ch in text.chars() {
         let keysym = character_to_keysym(ch);
         let keycode = keysym_to_keycode(&connection, keysym)?;
-        let needs_shift = ch.is_uppercase() || is_shift_symbol(ch);
-        if needs_shift {
-            let shift_kc = keysym_to_keycode(&connection, 0xffe1)?;
-            connection
-                .xtest_fake_input(2, shift_kc, 0, root, 0, 0, 0)
-                .map_err(|_| NativeError)?;
-            connection.flush().map_err(|_| NativeError)?;
-        }
-        connection
-            .xtest_fake_input(2, keycode, 0, root, 0, 0, 0)
-            .map_err(|_| NativeError)?;
-        connection.flush().map_err(|_| NativeError)?;
-        if needs_shift {
-            let shift_kc = keysym_to_keycode(&connection, 0xffe1)?;
-            connection
-                .xtest_fake_input(3, shift_kc, 0, root, 0, 0, 0)
-                .map_err(|_| NativeError)?;
-            connection.flush().map_err(|_| NativeError)?;
+        let send = send_event(&connection, root);
+        if ch.is_uppercase() || is_shift_symbol(ch) {
+            let shift = keysym_to_keycode(&connection, XK_SHIFT_L)?;
+            chord(&[shift, keycode], send)?;
+        } else {
+            chord(&[keycode], send)?;
         }
         if let Some(delay) = delay_ms {
             if delay > 0 {
@@ -397,46 +217,8 @@ fn x11_type_text(
         }
     }
     if press_return {
-        let return_keysym = 0xff0d;
-        let return_kc = keysym_to_keycode(&connection, return_keysym)?;
-        connection
-            .xtest_fake_input(2, return_kc, 0, root, 0, 0, 0)
-            .map_err(|_| NativeError)?;
-        connection.flush().map_err(|_| NativeError)?;
-        connection
-            .xtest_fake_input(3, return_kc, 0, root, 0, 0, 0)
-            .map_err(|_| NativeError)?;
-        connection.flush().map_err(|_| NativeError)?;
-    }
-    Ok(())
-}
-
-fn portal_type_text(
-    text: &str,
-    clear: bool,
-    press_return: bool,
-    delay_ms: Option<u64>,
-) -> Result<(), NativeError> {
-    if clear {
-        portal_hotkey(&["ctrl", "a"])?;
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        portal_press("BackSpace", 1, None)?;
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let (session_handle, connection) = ensure_portal_session()?;
-    for ch in text.chars() {
-        let keysym = character_to_keysym(ch);
-        portal_notify_keyboard_keysym(&connection, &session_handle, keysym, 1)?;
-        portal_notify_keyboard_keysym(&connection, &session_handle, keysym, 0)?;
-        if let Some(delay) = delay_ms {
-            if delay > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-            }
-        }
-    }
-    if press_return {
-        portal_notify_keyboard_keysym(&connection, &session_handle, 0xff0d, 1)?;
-        portal_notify_keyboard_keysym(&connection, &session_handle, 0xff0d, 0)?;
+        let return_kc = keysym_to_keycode(&connection, XK_RETURN)?;
+        chord(&[return_kc], send_event(&connection, root))?;
     }
     Ok(())
 }
@@ -449,15 +231,7 @@ pub(crate) fn native_press(
     if count == 0 || key.is_empty() {
         return Err(NativeError);
     }
-    match session_type() {
-        "x11" => x11_press(key, count, delay_ms),
-        "wayland" => portal_press(key, count, delay_ms),
-        _ => Err(NativeError),
-    }
-}
-
-fn x11_press(key: &str, count: u32, delay_ms: Option<u64>) -> Result<(), NativeError> {
-    let (connection, screen) = connect_x11()?;
+    let (connection, screen) = input_connection()?;
     let root = connection.setup().roots[screen].root;
     let keysym = keysym_for_name(key)
         .unwrap_or_else(|| key.chars().next().map(character_to_keysym).unwrap_or(0));
@@ -473,96 +247,45 @@ fn x11_press(key: &str, count: u32, delay_ms: Option<u64>) -> Result<(), NativeE
                 }
             }
         }
-        connection
-            .xtest_fake_input(2, keycode, 0, root, 0, 0, 0)
-            .map_err(|_| NativeError)?;
-        connection.flush().map_err(|_| NativeError)?;
-        connection
-            .xtest_fake_input(3, keycode, 0, root, 0, 0, 0)
-            .map_err(|_| NativeError)?;
-        connection.flush().map_err(|_| NativeError)?;
+        chord(&[keycode], send_event(&connection, root))?;
     }
     Ok(())
 }
 
-fn portal_press(key: &str, count: u32, delay_ms: Option<u64>) -> Result<(), NativeError> {
-    let keysym = keysym_for_name(key)
-        .unwrap_or_else(|| key.chars().next().map(character_to_keysym).unwrap_or(0));
-    if keysym == 0 {
-        return Err(NativeError);
-    }
-    let (session_handle, connection) = ensure_portal_session()?;
-    for i in 0..count {
-        if i > 0 {
-            if let Some(delay) = delay_ms {
-                if delay > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                }
-            }
-        }
-        portal_notify_keyboard_keysym(&connection, &session_handle, keysym, 1)?;
-        portal_notify_keyboard_keysym(&connection, &session_handle, keysym, 0)?;
-    }
-    Ok(())
+pub(crate) fn paste_available() -> bool {
+    secure_command("xclip").is_ok()
 }
 
 pub(crate) fn native_paste(text: &str) -> Result<(), NativeError> {
     if text.contains('\0') {
         return Err(NativeError);
     }
-    match session_type() {
-        "x11" => {
-            let status = secure_command("xclip")?
-                .args(["-selection", "clipboard"])
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .and_then(|mut child| {
-                    use std::io::Write as _;
-                    if let Some(ref mut stdin) = child.stdin {
-                        stdin.write_all(text.as_bytes())?;
-                    }
-                    child.wait_with_output()
-                })
-                .map_err(|_| NativeError)?;
-            if !status.status.success() {
-                return Err(NativeError);
-            }
-            x11_hotkey(&["ctrl", "v"])
-        }
-        "wayland" => {
-            let status = secure_command("wl-copy")?
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .and_then(|mut child| {
-                    use std::io::Write as _;
-                    if let Some(ref mut stdin) = child.stdin {
-                        stdin.write_all(text.as_bytes())?;
-                    }
-                    child.wait_with_output()
-                })
-                .map_err(|_| NativeError)?;
-            if !status.status.success() {
-                return Err(NativeError);
-            }
-            portal_hotkey(&["ctrl", "v"])
-        }
-        _ => Err(NativeError),
+    if session_type() != "x11" {
+        return Err(NativeError);
     }
+    let status = secure_command("xclip")?
+        .args(["-selection", "clipboard"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            if let Some(ref mut stdin) = child.stdin {
+                stdin.write_all(text.as_bytes())?;
+            }
+            child.wait_with_output()
+        })
+        .map_err(|_| NativeError)?;
+    if !status.status.success() {
+        return Err(NativeError);
+    }
+    native_hotkey(&["ctrl", "v"])
 }
 
 pub(crate) fn native_hotkey(keys: &[&str]) -> Result<(), NativeError> {
     if keys.is_empty() {
         return Err(NativeError);
     }
-    match session_type() {
-        "x11" => x11_hotkey(keys),
-        "wayland" => portal_hotkey(keys),
-        _ => Err(NativeError),
-    }
-}
-
-fn x11_hotkey(keys: &[&str]) -> Result<(), NativeError> {
-    let (connection, screen) = connect_x11()?;
+    let (connection, screen) = input_connection()?;
     let root = connection.setup().roots[screen].root;
     let mut keycodes = Vec::with_capacity(keys.len());
     for key in keys {
@@ -572,87 +295,38 @@ fn x11_hotkey(keys: &[&str]) -> Result<(), NativeError> {
         let keycode = keysym_to_keycode(&connection, keysym)?;
         keycodes.push(keycode);
     }
-    for keycode in &keycodes {
-        connection
-            .xtest_fake_input(2, *keycode, 0, root, 0, 0, 0)
-            .map_err(|_| NativeError)?;
-        connection.flush().map_err(|_| NativeError)?;
-    }
-    for keycode in keycodes.iter().rev() {
-        connection
-            .xtest_fake_input(3, *keycode, 0, root, 0, 0, 0)
-            .map_err(|_| NativeError)?;
-        connection.flush().map_err(|_| NativeError)?;
-    }
-    Ok(())
-}
-
-fn portal_hotkey(keys: &[&str]) -> Result<(), NativeError> {
-    let (session_handle, connection) = ensure_portal_session()?;
-    let mut keysyms = Vec::with_capacity(keys.len());
-    for key in keys {
-        let keysym = keysym_for_name(key)
-            .or_else(|| key.chars().next().map(character_to_keysym))
-            .ok_or(NativeError)?;
-        keysyms.push(keysym);
-    }
-    for keysym in &keysyms {
-        portal_notify_keyboard_keysym(&connection, &session_handle, *keysym, 1)?;
-    }
-    for keysym in keysyms.iter().rev() {
-        portal_notify_keyboard_keysym(&connection, &session_handle, *keysym, 0)?;
-    }
-    Ok(())
+    chord(&keycodes, send_event(&connection, root))
 }
 
 pub(crate) fn native_scroll(direction: Direction, amount: u32) -> Result<(), NativeError> {
     if amount == 0 {
         return Err(NativeError);
     }
-    match session_type() {
-        "x11" => x11_scroll(direction, amount),
-        "wayland" => portal_scroll(direction, amount),
-        _ => Err(NativeError),
-    }
+    let (connection, screen) = input_connection()?;
+    let root = connection.setup().roots[screen].root;
+    scroll(direction, amount, send_event(&connection, root))
 }
 
-fn x11_scroll(direction: Direction, amount: u32) -> Result<(), NativeError> {
-    let (connection, screen) = connect_x11()?;
-    let root = connection.setup().roots[screen].root;
-    let (button_down, button_up) = match direction {
-        Direction::Up => (4u8, 5u8),
-        Direction::Down => (5u8, 4u8),
-        Direction::Left => (6u8, 7u8),
-        Direction::Right => (7u8, 6u8),
+fn scroll(
+    direction: Direction,
+    amount: u32,
+    mut send: impl FnMut(u8, u8) -> Result<(), NativeError>,
+) -> Result<(), NativeError> {
+    let button = match direction {
+        Direction::Up => 4,
+        Direction::Down => 5,
+        Direction::Left => 6,
+        Direction::Right => 7,
     };
     for _ in 0..amount {
-        connection
-            .xtest_fake_input(4, button_down, 0, root, 0, 0, 0)
-            .map_err(|_| NativeError)?;
-        connection.flush().map_err(|_| NativeError)?;
-        connection
-            .xtest_fake_input(5, button_up, 0, root, 0, 0, 0)
-            .map_err(|_| NativeError)?;
-        connection.flush().map_err(|_| NativeError)?;
+        send(BUTTON_PRESS_EVENT, button)?;
+        send(BUTTON_RELEASE_EVENT, button)?;
     }
-    Ok(())
-}
-
-fn portal_scroll(direction: Direction, amount: u32) -> Result<(), NativeError> {
-    let (session_handle, connection) = ensure_portal_session()?;
-    let step = 10.0 * amount as f64;
-    let (dx, dy) = match direction {
-        Direction::Up => (0.0, -step),
-        Direction::Down => (0.0, step),
-        Direction::Left => (-step, 0.0),
-        Direction::Right => (step, 0.0),
-    };
-    portal_notify_pointer_axis(&connection, &session_handle, dx, dy)?;
     Ok(())
 }
 
 pub(crate) fn native_screenshot() -> Result<Vec<u8>, NativeError> {
-    match session_type() {
+    match display_session() {
         "x11" => x11_screenshot(),
         "wayland" => wayland_screenshot(),
         _ => Err(NativeError),
@@ -691,7 +365,7 @@ pub(crate) fn native_screen_content_hash() -> Result<String, NativeError> {
 }
 
 pub(crate) fn native_screens() -> Result<Value, NativeError> {
-    match session_type() {
+    match display_session() {
         "x11" => x11_screens(),
         "wayland" => wayland_screens(),
         _ => Err(NativeError),
@@ -976,9 +650,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_detection_never_advertises_both() {
-        let s = session_type();
-        assert!(!(s == "wayland" && s == "x11"));
+    fn wayland_never_falls_back_to_xwayland_input() {
+        assert_eq!(detect_session(Some("Wayland"), false, true), "wayland");
+        assert_eq!(detect_session(None, true, true), "wayland");
+        assert_eq!(detect_session(Some("x11"), true, true), "wayland");
+        assert_eq!(detect_session(Some("x11"), false, false), "unknown");
+        assert_eq!(detect_session(Some("x11"), false, true), "x11");
     }
 
     #[test]
@@ -1037,12 +714,53 @@ mod tests {
     }
 
     #[test]
-    fn scroll_directions_map_to_button_pairs() {
-        let (down, up) = (4u8, 5u8);
-        assert_eq!(down, 4);
-        assert_eq!(up, 5);
-        let (down, up) = (6u8, 7u8);
-        assert_eq!(down, 6);
-        assert_eq!(up, 7);
+    fn typing_releases_the_character_before_shift() {
+        let mut events = Vec::new();
+        for keys in [&[38][..], &[50, 38][..]] {
+            chord(keys, |event, key| {
+                events.push((event, key));
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            events,
+            [(2, 38), (3, 38), (2, 50), (2, 38), (3, 38), (3, 50)]
+        );
+    }
+
+    #[test]
+    fn chord_releases_shift_after_character_failure() {
+        for failed in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            let mut events = Vec::new();
+            let result = chord(&[50, 38], |event, key| {
+                events.push((event, key));
+                if key == 38 && event == failed {
+                    Err(NativeError)
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_err());
+            assert_eq!(events.last(), Some(&(KEY_RELEASE_EVENT, 50)));
+        }
+    }
+
+    #[test]
+    fn scroll_releases_the_same_button_every_step() {
+        for (direction, button) in [
+            (Direction::Up, 4),
+            (Direction::Down, 5),
+            (Direction::Left, 6),
+            (Direction::Right, 7),
+        ] {
+            let mut events = Vec::new();
+            scroll(direction, 2, |event, detail| {
+                events.push((event, detail));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(events, [(4, button), (5, button), (4, button), (5, button)]);
+        }
     }
 }
