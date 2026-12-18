@@ -683,10 +683,19 @@ impl IphoneExecutor {
             let capture_started = std::time::Instant::now();
             let mut subscription = device.controls.take();
             let screenshot = async {
-                match preview {
-                    Some(frame) => Ok(frame),
-                    None => capture(device).await,
+                if let Some(frame) = preview {
+                    return Ok(frame);
                 }
+                let frame = capture(device).await;
+                #[cfg(any(target_os = "ios", target_os = "visionos"))]
+                if device.live
+                    && device.allow_dynamic_input
+                    && let Some(media) = &device.media
+                    && let Ok((png, _)) = &frame
+                {
+                    media.frames.align(changed, png);
+                }
+                frame
             };
             let (png, coordinates) = if let Some((adapter, port)) = route {
                 ax::Subscription::during(
@@ -845,13 +854,6 @@ async fn capture(device: &mut Device) -> Result<(Vec<u8>, CoordinateObservation)
         .await
         .map_err(|_| service_error())?;
     let screen = screen_from_png(png, &device.rsd.uuid)?;
-    #[cfg(any(target_os = "ios", target_os = "visionos"))]
-    if device.live
-        && device.allow_dynamic_input
-        && let Some(media) = &device.media
-    {
-        media.frames.align(&screen.png);
-    }
     bind_display(device, screen)
 }
 
@@ -1691,23 +1693,8 @@ async fn perform(
         device.input = Some(IndigoInput::new(client));
     }
     let record = device.last.clone().ok_or_else(stale)?;
-    // Dynamic input fences geometry, not content. Only skip the PNG when both
-    // CoreDevice and a fresh frame independently confirm the selected panel.
-    #[cfg(any(target_os = "ios", target_os = "visionos"))]
-    let confirmed = device.live && dynamic_input(action, device.allow_dynamic_input) && {
-        let panel = record.displays.first().ok_or_else(stale)?;
-        displays::live_geometry_matches(device, panel.width, panel.height).await
-    };
-    #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
-    let confirmed = false;
-    let captured;
-    let live = if confirmed {
-        &record
-    } else {
-        captured = capture(device).await?.1;
-        &captured
-    };
-    let point = validate_action_frame(&record, live, target, action, device.allow_dynamic_input)?;
+    let (_, live) = capture(device).await?;
+    let point = validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
     let Some(mut touch) = touch else {
         check_protocol_boundary(cancellation, deadline)?;
         let input = device.input.as_mut().ok_or_else(service_error)?;
@@ -1743,7 +1730,7 @@ async fn perform(
         return Ok(());
     };
     let destination = if let Action::Drag { to, .. } = action {
-        Some(validate_fence(&record, live, to)?)
+        Some(validate_fence(&record, &live, to)?)
     } else {
         None
     };

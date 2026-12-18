@@ -105,12 +105,6 @@
     if (status || !frame) [self reset];
 }
 
-- (int)mapping:(CGSize)size {
-    if (!frame) return 0;
-    if (CVPixelBufferGetWidth(frame) == size.width && CVPixelBufferGetHeight(frame) == size.height) return 1;
-    return CGSizeEqualToSize(referenceSize, size) ? orientation : 0;
-}
-
 static CIImage *resize(CIImage *image, CGSize size) {
     CGSize source = image.extent.size;
     return [image imageByApplyingTransform:CGAffineTransformMakeScale(size.width / source.width, size.height / source.height)];
@@ -125,7 +119,6 @@ static CIImage *resize(CIImage *image, CGSize size) {
     if (!reference) return 0;
     referenceSize = reference.extent.size;
     CIImage *raw = [CIImage imageWithCVPixelBuffer:frame];
-    if (CGSizeEqualToSize(raw.extent.size, referenceSize)) return 1;
     if (!context) context = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer:@YES}];
     CGRect square = CGRectMake(0, 0, 32, 32);
     uint8_t expected[1024] = {}, actual[1024] = {};
@@ -147,14 +140,10 @@ static CIImage *resize(CIImage *image, CGSize size) {
 }
 
 - (NSData *)jpeg:(uint32_t)width height:(uint32_t)height {
-    if (!frame) return nil;
-    CIImage *image = [CIImage imageWithCVPixelBuffer:frame];
     CGSize size = CGSizeMake(width, height);
-    if (!CGSizeEqualToSize(image.extent.size, size)) {
-        if (!orientation || !CGSizeEqualToSize(referenceSize, size)) return nil;
-        image = resize([image imageByApplyingOrientation:orientation], size);
-    }
-    if (!context) context = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer:@YES}];
+    if (!frame || !orientation || !CGSizeEqualToSize(referenceSize, size)) return nil;
+    CIImage *raw = [CIImage imageWithCVPixelBuffer:frame];
+    CIImage *image = resize([raw imageByApplyingOrientation:orientation], size);
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     NSData *data = [context JPEGRepresentationOfImage:image
                                           colorSpace:space options:@{}];
@@ -165,10 +154,6 @@ static CIImage *resize(CIImage *image, CGSize size) {
 
 void *pf_video_new(void) {
     return (__bridge_retained void *)[PFVideo new];
-}
-
-int pf_video_mapping(void *video, uint32_t width, uint32_t height) {
-    return [(__bridge PFVideo *)video mapping:CGSizeMake(width, height)];
 }
 
 int pf_video_align(void *video, const uint8_t *bytes, size_t length) {

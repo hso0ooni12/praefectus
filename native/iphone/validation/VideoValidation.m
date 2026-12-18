@@ -38,7 +38,6 @@ static void check(SyntheticVideo *video, CIContext *renderer, CGColorSpaceRef sp
     CVPixelBufferRelease(reference);
     assert(png.length);
     assert([video align:png] == expected);
-    assert([video mapping:CGSizeMake(width, height)] == expected);
     NSData *jpeg = [video jpeg:width height:height];
     if (!expected) {
         assert(!jpeg);
@@ -65,7 +64,11 @@ int main(void) {
         SyntheticVideo *video = [SyntheticVideo new];
         const uint8_t upright[] = {0, 85, 170, 255};
         [video setLevels:upright];
+        assert(![video jpeg:80 height:120]);
+        check(video, renderer, space, 80, 120, 1, upright);
+        check(video, renderer, space, 80, 120, 3, (uint8_t[]){255, 170, 85, 0});
         check(video, renderer, space, 160, 240, 1, upright);
+        assert(![video jpeg:80 height:120]);
         check(video, renderer, space, 160, 240, 3, (uint8_t[]){255, 170, 85, 0});
         check(video, renderer, space, 240, 160, 6, (uint8_t[]){170, 0, 255, 85});
         check(video, renderer, space, 240, 160, 8, (uint8_t[]){85, 255, 0, 170});
@@ -74,6 +77,7 @@ int main(void) {
         const uint8_t blank[] = {0, 0, 0, 0};
         [video setLevels:blank];
         check(video, renderer, space, 160, 240, 0, blank);
+        check(video, renderer, space, 80, 120, 0, blank);
         CGColorSpaceRelease(space);
         puts("PFVideo validation passed");
     }

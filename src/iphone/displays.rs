@@ -28,35 +28,6 @@ impl IphoneExecutor {
     }
 }
 
-#[cfg(any(target_os = "ios", target_os = "visionos"))]
-pub(super) async fn live_geometry_matches(device: &mut Device, width: i64, height: i64) -> bool {
-    if device.display.is_none() || device.media.is_none() {
-        return false;
-    }
-    let Ok(Some(routes)) = tokio::time::timeout(Duration::from_millis(500), discover(device)).await
-    else {
-        return false;
-    };
-    let Some((id, video)) = &device.display else {
-        return false;
-    };
-    routes
-        .iter()
-        .any(|route| matches_panel(route, id, *video, width, height))
-        && device.media.as_ref().is_some_and(|media| {
-            !media.video.is_finished()
-                && media
-                    .frames
-                    .mapping(device.changed_at, width as u32, height as u32)
-                    .is_some()
-        })
-}
-
-#[cfg(any(test, target_os = "ios", target_os = "visionos"))]
-fn matches_panel(route: &Json, id: &str, video: i64, width: i64, height: i64) -> bool {
-    route["id"] == id && route["video"] == video && route["pixels"] == json!([width, height])
-}
-
 async fn discover(device: &mut Device) -> Option<Vec<Json>> {
     let mut services = device.rsd.services.values().filter(|service| {
         service
@@ -133,15 +104,6 @@ fn normalize(output: &Value) -> Option<Vec<Json>> {
 mod tests {
     use super::*;
     use plist_macro::plist;
-
-    #[test]
-    fn dynamic_input_requires_the_same_route_and_ordered_dimensions() {
-        let route = json!({"id":"inner", "video":2, "pixels":[2007,2853]});
-        assert!(matches_panel(&route, "inner", 2, 2007, 2853));
-        assert!(!matches_panel(&route, "outer", 2, 2007, 2853));
-        assert!(!matches_panel(&route, "inner", 1, 2007, 2853));
-        assert!(!matches_panel(&route, "inner", 2, 2853, 2007));
-    }
 
     #[test]
     fn keeps_integrated_routes_paired_and_omits_external_displays() {

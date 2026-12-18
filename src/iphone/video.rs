@@ -1,4 +1,4 @@
-//! Live frames. Strict actions always check a fresh CoreDevice screenshot.
+//! Live previews only. Coordinate input always checks a fresh CoreDevice screenshot.
 use idevice::core_device::{HevcDepacketizer, RtpPacket};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,25 @@ fn fresh(frame: Instant, changed: Instant, now: Instant) -> bool {
     frame > changed && now.duration_since(frame) < Duration::from_millis(200)
 }
 
+struct FrameTiming {
+    arrived: Instant,
+    calibrated: Option<Instant>,
+}
+
+impl FrameTiming {
+    fn align(&mut self, changed: Instant, now: Instant, compare: impl FnOnce() -> bool) {
+        self.calibrated = (fresh(self.arrived, changed, now) && compare()).then_some(self.arrived);
+    }
+
+    fn can_preview(&self, changed: Instant, now: Instant) -> bool {
+        // New pictures do not refresh the last screenshot's orientation evidence.
+        fresh(self.arrived, changed, now)
+            && self
+                .calibrated
+                .is_some_and(|at| at > changed && now.duration_since(at) < Duration::from_secs(1))
+    }
+}
+
 #[cfg(any(target_os = "ios", target_os = "visionos"))]
 pub(super) use apple::Frames;
 
@@ -64,7 +83,6 @@ mod apple {
 
     unsafe extern "C" {
         fn pf_video_new() -> *mut c_void;
-        fn pf_video_mapping(decoder: *mut c_void, width: u32, height: u32) -> i32;
         fn pf_video_align(decoder: *mut c_void, bytes: *const u8, length: usize) -> i32;
         fn pf_video_free(decoder: *mut c_void);
         fn pf_video_push(decoder: *mut c_void, bytes: *const u8, len: usize);
@@ -72,7 +90,7 @@ mod apple {
         -> *mut u8;
     }
 
-    struct Decoder(*mut c_void, Instant);
+    struct Decoder(*mut c_void, FrameTiming);
     // The decoder has a single owner and all access is serialized by Frames.
     unsafe impl Send for Decoder {}
     impl Drop for Decoder {
@@ -85,29 +103,18 @@ mod apple {
     pub(crate) struct Frames(Arc<Mutex<Option<Decoder>>>);
 
     impl Frames {
-        pub(crate) fn mapping(&self, changed: Instant, width: u32, height: u32) -> Option<i32> {
-            let slot = self.0.lock().ok()?;
-            let d = slot.as_ref()?;
-            if !fresh(d.1, changed, Instant::now()) {
-                return None;
-            }
-            let value = unsafe { pf_video_mapping(d.0, width, height) };
-            (value != 0).then_some(value)
-        }
-
-        pub(crate) fn align(&self, png: &[u8]) -> i32 {
-            let Ok(slot) = self.0.lock() else { return 0 };
-            let Some(d) = slot.as_ref() else { return 0 };
-            if d.1.elapsed() >= Duration::from_millis(200) {
-                return 0;
-            }
-            unsafe { pf_video_align(d.0, png.as_ptr(), png.len()) }
+        pub(crate) fn align(&self, changed: Instant, png: &[u8]) {
+            let Ok(mut slot) = self.0.lock() else { return };
+            let Some(d) = slot.as_mut() else { return };
+            d.1.align(changed, Instant::now(), || unsafe {
+                pf_video_align(d.0, png.as_ptr(), png.len()) != 0
+            });
         }
 
         pub(crate) fn jpeg(&self, changed: Instant, width: u32, height: u32) -> Option<Vec<u8>> {
             let lock = self.0.lock().ok()?;
             let decoder = lock.as_ref()?;
-            if !fresh(decoder.1, changed, Instant::now()) {
+            if !decoder.1.can_preview(changed, Instant::now()) {
                 return None;
             }
             let mut len = 0;
@@ -145,12 +152,18 @@ mod apple {
                         Ok(Some((bytes, arrived))) => {
                             if let Ok(mut slot) = self.0.lock() {
                                 let decoder = slot.get_or_insert_with(|| {
-                                    Decoder(unsafe { pf_video_new() }, arrived)
+                                    Decoder(
+                                        unsafe { pf_video_new() },
+                                        FrameTiming {
+                                            arrived,
+                                            calibrated: None,
+                                        },
+                                    )
                                 });
                                 if !decoder.0.is_null() {
                                     // Decode stale pictures for reference continuity; jpeg rejects
                                     // them using the first packet's arrival, not completion time.
-                                    decoder.1 = arrived;
+                                    decoder.1.arrived = arrived;
                                     unsafe {
                                         pf_video_push(decoder.0, bytes.as_ptr(), bytes.len())
                                     };
@@ -210,6 +223,42 @@ mod apple {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_frames_do_not_extend_calibration_or_carry_it_across_input() {
+        let changed = Instant::now();
+        let first = changed + Duration::from_millis(1);
+        let mut timing = FrameTiming {
+            arrived: first,
+            calibrated: None,
+        };
+        assert!(!timing.can_preview(changed, first));
+        timing.align(changed, first, || true);
+        timing.arrived = first + Duration::from_millis(999);
+        assert!(timing.can_preview(changed, timing.arrived));
+        assert!(!timing.can_preview(first, timing.arrived));
+        assert!(!timing.can_preview(changed, first + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn stale_pre_input_or_failed_alignment_invalidates_previous_success() {
+        let changed = Instant::now();
+        let first = changed + Duration::from_millis(1);
+        let mut timing = FrameTiming {
+            arrived: first,
+            calibrated: None,
+        };
+        timing.align(changed, first, || true);
+        let later = first + Duration::from_millis(200);
+        timing.align(changed, later, || panic!("stale frame"));
+        timing.arrived = later;
+        assert!(!timing.can_preview(changed, later));
+        timing.align(later, later, || panic!("pre-input frame"));
+        timing.align(changed, later, || true);
+        assert!(timing.can_preview(changed, later));
+        timing.align(changed, later, || false);
+        assert!(!timing.can_preview(changed, later));
+    }
 
     #[test]
     fn only_complete_pictures_survive_wrap_and_loss() {
