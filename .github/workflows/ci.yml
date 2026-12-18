@@ -42,6 +42,7 @@ jobs:
           "TEMP=$privateState" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TMP=$privateState" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - run: cargo test --locked --workspace --all-features
+      - run: cargo run --locked --example signed_execution
       - if: matrix.os == 'macos-latest'
         run: cargo test --locked -p praefectus-phone --lib apple_pairing_framework_interoperability -- --ignored
       - run: cargo check --locked --workspace --all-targets --all-features

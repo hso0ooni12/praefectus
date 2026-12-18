@@ -761,7 +761,6 @@ struct MacSurfaceRecord {
 #[derive(Clone, Debug)]
 pub enum ResolvedTarget {
     Point(NativePoint),
-    #[cfg(feature = "phone-protocol")]
     IphoneCoordinates(TargetRef),
     Element(Box<NativeElement>),
     Semantic(semantic::SemanticTargetRef),
@@ -4936,9 +4935,7 @@ impl<E: Executor> Engine<E> {
 
 impl Capabilities {
     fn is_iphone(&self) -> bool {
-        cfg!(feature = "phone-protocol")
-            && self.platform == "ios"
-            && self.backend == "praefectus-iphone-coredevice"
+        self.platform == "ios" && self.backend == "praefectus-iphone-coredevice"
     }
 }
 
@@ -6415,7 +6412,6 @@ impl NativeExecutor {
         }
         match target {
             Some(ResolvedTarget::Point(_)) | None => {}
-            #[cfg(feature = "phone-protocol")]
             Some(ResolvedTarget::IphoneCoordinates(_)) => {
                 return Err(no_effect("foreign executor target"));
             }
@@ -6473,7 +6469,6 @@ impl NativeExecutor {
         }
         let native_target = || match target {
             Some(ResolvedTarget::Point(point)) => Ok(Target::Point(point.clone())),
-            #[cfg(feature = "phone-protocol")]
             Some(ResolvedTarget::IphoneCoordinates(_)) => Err(no_effect("foreign executor target")),
             Some(ResolvedTarget::Element(element)) => Ok(Target::Element(element.clone())),
             Some(ResolvedTarget::Semantic(_)) => Err(no_effect("semantic target was not routed")),
@@ -7288,8 +7283,7 @@ fn validate_request(request: &ActionRequest) -> Result<(), ProtocolError> {
                 | Action::TypeText { .. }
                 | Action::Paste { .. }
         )
-        && !(cfg!(feature = "phone-protocol")
-            && matches!(&request.action, Action::Hotkey { keys } if keys == &["command", "l"]))
+        && !matches!(&request.action, Action::Hotkey { keys } if keys == &["command", "l"])
     {
         return Err(ProtocolError::InvalidRequest(
             "coordinate targets support only input actions".to_string(),
@@ -9265,7 +9259,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "phone-protocol")]
     mod iphone_execution {
         use super::mock_action_request;
         use crate::*;

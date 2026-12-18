@@ -27,7 +27,6 @@ include = [
 default = []
 screencapturekit = ["dep:screencapturekit"]
 skylight = []
-phone-protocol = []
 
 [workspace]
 members = ["phone", "native/iphone"]

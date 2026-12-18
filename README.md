@@ -8,7 +8,7 @@ Praefectus is a Rust library and JSON CLI for inspecting desktop controls and ac
 | Loopback browser | `cargo add praefectus@0.10` | `praefectus::cdp::CdpExecutor` |
 | iPhone (experimental) | `cargo add praefectus@0.10 praefectus-phone@0.10` | `praefectus_phone::IphoneExecutor` |
 
-Moving from 0.9? Replace the `iphone` feature and `praefectus::iphone` imports with [praefectus-phone](https://docs.rs/praefectus-phone/). It enables `phone-protocol` automatically. Desktop builds no longer include the phone transport, even with all features enabled.
+Moving from 0.9? Replace the `iphone` feature and `praefectus::iphone` imports with [praefectus-phone](https://docs.rs/praefectus-phone/). The shared protocol types stay in `praefectus`. Desktop builds no longer include the phone transport, even with all features enabled.
 
 Use the CLI to inspect your setup. For host-authorized execution, use the [Rust library](https://docs.rs/praefectus/latest/praefectus/) with your own `Ed25519AuthorityVerifier`. The CLI signs its own requests and cannot enforce independent host approval.
 
