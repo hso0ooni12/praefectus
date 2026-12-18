@@ -39,6 +39,8 @@ mod windows_capture;
 mod windows_uia;
 
 pub const PROTOCOL_VERSION: u16 = 2;
+/// Maximum UTF-8 byte length of a `type_text` or `paste` action.
+pub const MAX_INPUT_TEXT_BYTES: usize = 16 * 1024;
 const MAX_COORDINATE_OBSERVATION_AGE_MS: i64 = 30_000;
 const MAX_VERIFICATION_JSON_BYTES: usize = 64 * 1024;
 const MAX_VERIFICATION_JSON_DEPTH: usize = 32;
@@ -494,8 +496,9 @@ pub fn action_delivery_route(action: &Action) -> DeliveryRoute {
     }
 }
 
-fn request_delivery_route(action: &Action, target: &TargetRef) -> DeliveryRoute {
+fn claim_delivery_route(action: &Action, target: &TargetRef) -> DeliveryRoute {
     match (action, target) {
+        (Action::Scroll { .. }, _) => DeliveryRoute::Unknown,
         (
             Action::Invoke
             | Action::SetValue { .. }
@@ -503,23 +506,8 @@ fn request_delivery_route(action: &Action, target: &TargetRef) -> DeliveryRoute 
             | Action::PerformSecondaryAction { .. },
             TargetRef::Element { .. },
         ) => DeliveryRoute::TargetAddressed,
-        (Action::Scroll { .. }, TargetRef::Element { .. }) => {
-            if cfg!(target_os = "macos") {
-                native_pointer_delivery_route()
-            } else {
-                DeliveryRoute::TargetAddressed
-            }
-        }
         (_, TargetRef::Element { .. }) => native_pointer_delivery_route(),
         _ => DeliveryRoute::Pointer,
-    }
-}
-
-fn claim_delivery_route(action: &Action, target: &TargetRef) -> DeliveryRoute {
-    if matches!(action, Action::Scroll { .. }) {
-        DeliveryRoute::Unknown
-    } else {
-        request_delivery_route(action, target)
     }
 }
 
@@ -6011,7 +5999,9 @@ impl NativeExecutor {
         cancellation: &CancellationToken,
         deadline_at_ms: i64,
     ) -> Result<(), DispatchError> {
-        if text.is_empty() || text.len() > 16 * 1024 || delay_ms.is_some_and(|delay| delay > 1_000)
+        if text.is_empty()
+            || text.len() > MAX_INPUT_TEXT_BYTES
+            || delay_ms.is_some_and(|delay| delay > 1_000)
         {
             return Err(no_effect("type action parameters are invalid"));
         }
@@ -7462,7 +7452,7 @@ fn validate_action(action: &Action) -> Result<(), ProtocolError> {
         Action::Click { count, .. } => (1..=3).contains(count),
         Action::TypeText { text, delay_ms, .. } => {
             !text.is_empty()
-                && text.len() <= 16 * 1024
+                && text.len() <= MAX_INPUT_TEXT_BYTES
                 && delay_ms.is_none_or(|delay| delay <= 1_000)
         }
         Action::Press {
@@ -7475,7 +7465,7 @@ fn validate_action(action: &Action) -> Result<(), ProtocolError> {
                 && (1..=100).contains(count)
                 && delay_ms.is_none_or(|delay| delay <= 1_000)
         }
-        Action::Paste { text } => !text.is_empty() && text.len() <= 16 * 1024,
+        Action::Paste { text } => !text.is_empty() && text.len() <= MAX_INPUT_TEXT_BYTES,
         Action::Hotkey { keys } => {
             !keys.is_empty()
                 && keys.len() <= 8

@@ -35,6 +35,10 @@ On iOS use `IphoneConfig::on_phone(port, record)` with a host-managed loopback V
 
 Pass the same executor to `praefectus::Engine::new` with a private ledger and your host verifier. Sign the approved action and target together. See the [signed example](https://github.com/softwarecorporation/praefectus/blob/v0.10.0/examples/signed_execution.rs) for the protocol and the [Rust host](https://github.com/softwarecorporation/praefectus/blob/v0.10.0/native/iphone/src/lib.rs) for phone-specific requests. Inspect `report.terminal()` after execution. Reconcile `outcome_unknown` with the device instead of resending the action.
 
-The executor checks pixels by default. `allow_dynamic_input()` can send taps or text to a different control if focus or content changes. Longer text, unsupported characters and a trailing Return can replace the clipboard. Keep pairing records, screenshots and typed text out of logs.
+The executor checks pixels by default. `allow_dynamic_input()` can send taps or text to a different control if focus or content changes. Keep pairing records, screenshots and typed text out of logs.
+
+For `scroll`, set `amount` to 1. Leave a quarter of the display free in the direction of finger travel, opposite the scroll direction. The executor rejects shorter paths before contact rather than risk a tap.
+
+For `type_text`, set `clear` to false and omit `delay_ms`. Direct typing assumes a US keyboard and accepts up to 128 ASCII bytes of letters, digits, spaces, periods, hyphens and slashes with `press_return: false`. Other text or `press_return: true` requires the pasteboard service and replaces the clipboard, as does `paste`. Obtain approval for that side effect. Both actions require 1 to 16,384 UTF-8 bytes.
 
 ISC. The adapted RemotePairing client retains its [MIT notice](https://github.com/softwarecorporation/praefectus/blob/v0.10.0/phone/src/iphone_transport/LICENSE.txt).

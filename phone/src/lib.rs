@@ -1219,10 +1219,8 @@ impl Executor for IphoneExecutor {
                 ));
             };
             let record = device.last.clone().ok_or_else(stale)?;
-            validate_fence(&record, &record, target)?;
-            if let Action::Drag { to, .. } = action {
-                validate_fence(&record, &record, to)?;
-            }
+            let point = validate_fence(&record, &record, target)?;
+            swipe_destination(action, &point, &record)?;
             if !dynamic_input(action, device.allow_dynamic_input) {
                 let (_, live) = capture(device).await?;
                 validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
@@ -1310,7 +1308,7 @@ impl Executor for IphoneExecutor {
 
 fn direct_text(action: &Action) -> bool {
     matches!(action, Action::TypeText { text, press_return: false, .. }
-        if text.len() <= 128 && text.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b' ' | b'.' | b'-' | b'/')))
+        if (1..=128).contains(&text.len()) && text.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b' ' | b'.' | b'-' | b'/')))
 }
 
 fn valid_bundle(name: &str) -> bool {
@@ -1351,13 +1349,16 @@ fn validate_action(action: &Action, has_pasteboard: bool) -> Result<(), Protocol
             count: 1,
             delay_ms: None,
         } => ["home", "return", "backspace", "escape"].contains(&key.as_str()),
-        Action::Paste { text } => has_pasteboard && text.len() <= 64 * 1024,
-        Action::TypeText {
+        Action::Paste { text }
+        | Action::TypeText {
             text,
             clear: false,
             delay_ms: None,
             ..
-        } => direct_text(action) || (has_pasteboard && text.len() <= 64 * 1024),
+        } => {
+            (1..=praefectus::MAX_INPUT_TEXT_BYTES).contains(&text.len())
+                && (has_pasteboard || direct_text(action))
+        }
         Action::Application {
             operation: ApplicationOperation::Launch,
             name,
@@ -1650,9 +1651,7 @@ impl IndigoInput {
 
     async fn swipe(
         &mut self,
-        action: &Action,
-        destination: Option<&NativePoint>,
-        panel: &DisplayGeometry,
+        destination: &NativePoint,
         cancellation: &CancellationToken,
         deadline: i64,
     ) -> Result<(), ProtocolError> {
@@ -1660,21 +1659,12 @@ impl IndigoInput {
             return Err(service_error());
         };
         let (start_x, start_y) = (*x, *y);
-        let (dx, dy) = match (action, destination) {
-            (Action::Drag { .. }, Some(to)) => (to.x - start_x, to.y - start_y),
-            (Action::Scroll { direction, .. }, _) => match direction {
-                Direction::Down => (0, -panel.height / 4),
-                Direction::Up => (0, panel.height / 4),
-                Direction::Right => (-panel.width / 4, 0),
-                Direction::Left => (panel.width / 4, 0),
-            },
-            _ => return Err(stale()),
-        };
+        let (dx, dy) = (destination.x - start_x, destination.y - start_y);
         for i in 1..=20 {
             tokio::time::sleep(Duration::from_millis(10)).await;
             check_protocol_boundary(cancellation, deadline)?;
-            *x = (start_x + dx * i / 20).clamp(0, panel.width - 1);
-            *y = (start_y + dy * i / 20).clamp(0, panel.height - 1);
+            *x = start_x + dx * i / 20;
+            *y = start_y + dy * i / 20;
             self.client
                 .send_digitizer(
                     (*x as f64, *y as f64),
@@ -1696,6 +1686,35 @@ impl IndigoInput {
         }
         Ok(())
     }
+}
+
+fn swipe_destination(
+    action: &Action,
+    start: &NativePoint,
+    record: &CoordinateObservation,
+) -> Result<Option<NativePoint>, ProtocolError> {
+    let panel = record.displays.first().ok_or_else(stale)?;
+    let mut end = start.clone();
+    match action {
+        Action::Drag { to, .. } => end = validate_fence(record, record, to)?,
+        Action::Scroll { direction, .. } => match direction {
+            Direction::Down => end.y -= panel.height / 4,
+            Direction::Up => end.y += panel.height / 4,
+            Direction::Right => end.x -= panel.width / 4,
+            Direction::Left => end.x += panel.width / 4,
+        },
+        _ => return Ok(None),
+    }
+    // Clipping at the edge can turn the requested swipe into a tap.
+    if !(0..panel.width).contains(&end.x)
+        || !(0..panel.height).contains(&end.y)
+        || hid_point(start, panel) == hid_point(&end, panel)
+    {
+        return Err(ProtocolError::InvalidRequest(
+            "insufficient swipe travel".into(),
+        ));
+    }
+    Ok(Some(end))
 }
 
 // A video stream does not give raw mainTouchscreen reports a display selector.
@@ -1748,23 +1767,16 @@ async fn perform(
     // Dynamic actions need fresh geometry, not a second full transfer of the pixels.
     let panel = record.displays.first().ok_or_else(stale)?;
     let dynamic = device.live && dynamic_input(action, device.allow_dynamic_input);
-    let (point, destination) =
-        if dynamic && displays::confirms_geometry(device, panel.width, panel.height).await {
-            (validate_fence(&record, &record, target)?, None)
-        } else {
-            if dynamic {
-                fallback_chain.push("iphone_geometry_from_png".into());
-            }
-            let (_, live) = capture(device).await?;
-            let point =
-                validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?;
-            let destination = if let Action::Drag { to, .. } = action {
-                Some(validate_fence(&record, &live, to)?)
-            } else {
-                None
-            };
-            (point, destination)
-        };
+    let point = if dynamic && displays::confirms_geometry(device, panel.width, panel.height).await {
+        validate_fence(&record, &record, target)?
+    } else {
+        if dynamic {
+            fallback_chain.push("iphone_geometry_from_png".into());
+        }
+        let (_, live) = capture(device).await?;
+        validate_action_frame(&record, &live, target, action, device.allow_dynamic_input)?
+    };
+    let destination = swipe_destination(action, &point, &record)?;
     let Some(mut touch) = touch else {
         check_protocol_boundary(cancellation, deadline)?;
         let input = device.input.as_mut().ok_or_else(service_error)?;
@@ -1778,16 +1790,9 @@ async fn perform(
             if let Some(duration) = click_duration(action) {
                 return input.hold(key, duration).await;
             }
+            let end = destination.as_ref().ok_or_else(stale)?;
             input.press(key).await?;
-            input
-                .swipe(
-                    action,
-                    destination.as_ref(),
-                    &record.displays[0],
-                    cancellation,
-                    deadline,
-                )
-                .await?;
+            input.swipe(end, cancellation, deadline).await?;
             return input.release().await;
         }
         if address_shortcut(action) {
@@ -1820,27 +1825,13 @@ async fn perform(
             .await
         }
         Action::Drag { .. } | Action::Scroll { .. } => {
-            let (end_x, end_y) = match (action, destination.as_ref()) {
-                (Action::Drag { .. }, Some(to)) => hid_point(to, display),
-                (Action::Scroll { direction, .. }, _) => match direction {
-                    Direction::Down => (x, y.saturating_sub(16384)),
-                    Direction::Up => (x, y.saturating_add(16384)),
-                    Direction::Right => (x.saturating_sub(16384), y),
-                    Direction::Left => (x.saturating_add(16384), y),
-                },
-                _ => return Err(stale()),
-            };
+            let end = hid_point(destination.as_ref().ok_or_else(stale)?, display);
             HidContact {
                 client: touch,
                 x,
                 y,
             }
-            .drag(
-                &mut device.held_touch,
-                (end_x, end_y),
-                cancellation,
-                deadline,
-            )
+            .drag(&mut device.held_touch, end, cancellation, deadline)
             .await
         }
         Action::Press { key, .. } => {
@@ -1885,6 +1876,7 @@ async fn perform(
                 .connect(&mut device.adapter)
                 .await
                 .map_err(|_| service_error())?;
+            check_protocol_boundary(cancellation, deadline)?;
             paste
                 .set_text(text, "com.apple.UIKit.pboard.general")
                 .await
@@ -2827,6 +2819,33 @@ mod tests {
     }
 
     #[test]
+    fn scroll_requires_a_full_swipe_before_contact_on_either_backend() {
+        let screen = screen();
+        let record = screen.coordinates();
+        for (direction, x, y, end_x, end_y) in [
+            (Direction::Down, 75, 150, 75, 0),
+            (Direction::Up, 75, 450, 75, 600),
+            (Direction::Right, 75, 150, 0, 150),
+            (Direction::Left, 225, 150, 300, 150),
+        ] {
+            let action = Action::Scroll {
+                direction,
+                amount: 1,
+            };
+            let end = swipe_destination(&action, &NativePoint { x, y }, record)
+                .unwrap()
+                .unwrap();
+            assert_eq!((end.x, end.y), (end_x, end_y));
+            assert!(swipe_destination(&action, &end, record).is_err());
+            let short = NativePoint {
+                x: x + (end_x - x).signum(),
+                y: y + (end_y - y).signum(),
+            };
+            assert!(swipe_destination(&action, &short, record).is_err());
+        }
+    }
+
+    #[test]
     fn secondary_scroll_and_drag_release_at_the_selected_panel_destination() {
         use tokio::io::AsyncReadExt;
         Runtime::new().unwrap().block_on(async {
@@ -2856,10 +2875,10 @@ mod tests {
                     bytes
                 });
                 let record = screen.coordinates();
-                let destination = match &action {
-                    Action::Drag { to, .. } => Some(validate_fence(record, record, to).unwrap()),
-                    _ => None,
-                };
+                let destination =
+                    swipe_destination(&action, &NativePoint { x: 75, y: 450 }, record)
+                        .unwrap()
+                        .unwrap();
                 input
                     .press(IndigoKey::Contact {
                         display: 2,
@@ -2869,13 +2888,7 @@ mod tests {
                     .await
                     .unwrap();
                 input
-                    .swipe(
-                        &action,
-                        destination.as_ref(),
-                        &record.displays[0],
-                        &CancellationToken::default(),
-                        i64::MAX,
-                    )
+                    .swipe(&destination, &CancellationToken::default(), i64::MAX)
                     .await
                     .unwrap();
                 input.release().await.unwrap();
@@ -3025,6 +3038,20 @@ mod tests {
         assert!(session.input_actions().iter().any(|a| a == "paste"));
         for action in &fallback {
             assert!(validate_action(action, session.has_pasteboard()).is_ok());
+        }
+        for (text, accepted) in [
+            (String::new(), false),
+            ("é".repeat(8192), true),
+            ("é".repeat(8192) + "a", false),
+        ] {
+            assert_eq!(
+                validate_action(&typing(text.clone(), false), true).is_ok(),
+                accepted
+            );
+            assert_eq!(
+                validate_action(&Action::Paste { text }, true).is_ok(),
+                accepted
+            );
         }
     }
 
