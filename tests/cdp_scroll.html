@@ -23,9 +23,11 @@ for (const flexWrap of ['nowrap', 'wrap-reverse']) {
         box[offset] = 9999;
         const max = box[offset];
         if (max === min) throw Error('Missing overflow');
-        for (const start of [min, min + 50, (min + max) / 2, max - 50, max])
+        for (const requested of [min, min + 50, (min + max) / 2, max - 50, max])
         for (const delta of [-100, 100]) {
-            box[offset] = start;
+            box[offset] = requested;
+            // An odd scrollbar width can put the midpoint between pixels.
+            const start = box[offset];
             const probe = scrollElement.call(box);
             const expected = Math.min(max, Math.max(min, start + delta));
             const moved = start !== expected;
