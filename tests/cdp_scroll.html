@@ -40,12 +40,15 @@ for (const flexWrap of ['nowrap', 'wrap-reverse']) {
 }
 const zoomed = document.createElement('div');
 zoomed.style.cssText = 'overflow:auto;zoom:1.25;height:200px';
-zoomed.innerHTML = '<div style="height:801.4px"></div>';
+zoomed.innerHTML = '<div style="height:901.4px"></div>';
 document.body.append(zoomed);
 zoomed.scrollTop = 9999;
 const end = zoomed.scrollTop;
-if (!scrollElement.call(zoomed).up || !scrollElement.call(zoomed, 'y', -100).eligible ||
-    Math.abs(end - zoomed.scrollTop - 100) > 0.001) throw Error('Cannot return from zoomed endpoint');
+if (!scrollElement.call(zoomed).up) throw Error('Missing upward scroll at zoomed endpoint');
+const result = scrollElement.call(zoomed, 'y', -100);
+if (!result.eligible || result.before !== end || result.intended !== end - 100 ||
+    result.after !== result.intended || result.after !== zoomed.scrollTop ||
+    result.before - result.after > 100) throw Error('Cannot verify return from zoomed endpoint');
 cases++;
 document.body.textContent = `Passed ${cases} scroll checks`;
 </script>

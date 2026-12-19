@@ -3796,6 +3796,13 @@ mod tests {
     fn scroll_mismatch_and_post_send_failure_are_unknown() {
         for effect in [
             Ok(scroll_effect_result(true, 0.0, 100.0, 0.0)),
+            // Chromium can round a zoomed scroll offset even when the direction is correct.
+            Ok(scroll_effect_result(
+                true,
+                501.6000061035156,
+                601.6000061035156,
+                601.5999755859375,
+            )),
             Err(CdpChannelError::AfterSend),
         ] {
             let (executor, resolved) = resolved_scroll();
