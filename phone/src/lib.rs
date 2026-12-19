@@ -3136,6 +3136,22 @@ mod tests {
         assert_eq!(session.input_actions(Some(2)), ["press"]);
         assert!(!session.supports_input(&press("home"), None));
         assert!(session.supports_input(&press("escape"), None));
+        session
+            .services
+            .push("com.apple.coredevice.pasteboardservice".into());
+        let actions = session.input_actions(None);
+        assert!(actions.iter().any(|action| action == "type_text"));
+        assert!(actions.iter().any(|action| action == "paste"));
+        for (text, supported) in [("a!", true), ("a", false)] {
+            let action = Action::TypeText {
+                text: text.into(),
+                clear: false,
+                press_return: false,
+                delay_ms: None,
+            };
+            assert!(validate_action(&action, session.has_pasteboard()).is_ok());
+            assert_eq!(session.supports_input(&action, None), supported);
+        }
         session.services = vec![DISPLAY_SERVICE.into()];
         assert!(session.input_actions(None).is_empty());
     }
