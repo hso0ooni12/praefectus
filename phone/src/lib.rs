@@ -3021,10 +3021,14 @@ mod tests {
             let token = CancellationToken::default();
             let end = NativePoint { x: 76, y: 449 };
             let mut actual = vec![0; expected_events(2).await.len()];
-            let (result, ()) = tokio::join!(input.swipe(&end, &token, i64::MAX), async {
-                peer.read_exact(&mut actual).await.unwrap();
-                token.cancel();
-            });
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(input.swipe(&end, &token, i64::MAX), async {
+                    peer.read_exact(&mut actual).await.unwrap();
+                    token.cancel();
+                })
+            })
+            .await
+            .expect("timed out waiting for the first drag position and cancellation");
             assert!(matches!(result, Err(ProtocolError::ObservationCancelled)));
             IndigoInput::finish(&mut Some(input), false).await;
             peer.read_to_end(&mut actual).await.unwrap();
