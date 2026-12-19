@@ -3,7 +3,7 @@
 //! Start with [`NativeExecutor`] or [`cdp::CdpExecutor`]. Pass the executor, a private
 //! ledger path and a host-pinned [`Ed25519AuthorityVerifier`] to [`Engine::new`].
 //! Inspect [`ExecuteReport::terminal`] even when [`Engine::execute`] returns `Ok`.
-//! See the [signed example](https://github.com/softwarecorporation/praefectus/blob/v0.10.0/examples/signed_execution.rs)
+//! See the [signed example](https://github.com/softwarecorporation/praefectus/blob/d1573530adcadc753175e6cc1ce38b6382749349/examples/signed_execution.rs)
 //! or use [praefectus-phone](https://docs.rs/praefectus-phone/) for iPhone input.
 #![allow(clippy::collapsible_if, clippy::needless_return)]
 use std::collections::BTreeMap;
@@ -1055,6 +1055,7 @@ fn mac_key_name_code(name: &str) -> Option<u16> {
         "f12" => Some(0x6F),
         "insert" => Some(0x72),
         "printscreen" => Some(0x69),
+        key if key.len() == 1 => mac_key_code(key.chars().next()?.to_ascii_lowercase()),
         _ => None,
     }
 }
@@ -1300,13 +1301,7 @@ fn mac_hotkey(_keys: &[&str]) -> Result<(), NativeError> {
     }
     let code = _keys
         .last()
-        .and_then(|k| {
-            mac_key_name_code(k).or_else(|| {
-                k.chars()
-                    .next()
-                    .and_then(|ch| mac_key_code(ch.to_ascii_lowercase()))
-            })
-        })
+        .and_then(|key| mac_key_name_code(key))
         .ok_or(NativeError)?;
     let mut flags: u64 = 0;
     for &mod_key in &_keys[.._keys.len().saturating_sub(1)] {
@@ -1658,13 +1653,7 @@ impl NativeRuntime {
             {
                 return Err(NativeError);
             }
-            let code = mac_key_name_code(_key)
-                .or_else(|| {
-                    _key.chars()
-                        .next()
-                        .and_then(|ch| mac_key_code(ch.to_ascii_lowercase()))
-                })
-                .ok_or(NativeError)?;
+            let code = mac_key_name_code(_key).ok_or(NativeError)?;
             for i in 0.._count {
                 if i > 0
                     && let Some(delay) = _delay_ms
@@ -1679,10 +1668,10 @@ impl NativeRuntime {
         Err(NativeError)
     }
 
-    fn paste(&self, _text: &str) -> Result<(), NativeError> {
+    fn write_clipboard(&self, _text: &str) -> Result<(), NativeError> {
         #[cfg(target_os = "linux")]
         {
-            return linux_input::native_paste(_text);
+            return linux_input::write_clipboard(_text);
         }
         #[cfg(windows)]
         {
@@ -1690,7 +1679,6 @@ impl NativeRuntime {
             use windows::Win32::System::DataExchange::*;
             use windows::Win32::System::Memory::*;
             use windows::Win32::System::Ole::CF_UNICODETEXT;
-            use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
             let wide: Vec<u16> = _text.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_size = wide.len() * std::mem::size_of::<u16>();
@@ -1711,6 +1699,9 @@ impl NativeRuntime {
                 unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_size) }.map_err(|_| NativeError)?;
             let ptr = unsafe { GlobalLock(hglobal) };
             if ptr.is_null() {
+                unsafe {
+                    let _ = GlobalFree(Some(hglobal));
+                }
                 return Err(NativeError);
             }
             unsafe {
@@ -1725,29 +1716,7 @@ impl NativeRuntime {
                 }
                 return Err(NativeError);
             }
-            drop(_guard);
-
-            let make_keybd = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| -> INPUT {
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: vk,
-                            wScan: 0,
-                            dwFlags: flags,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                }
-            };
-            let ctrl_v = [
-                make_keybd(VK_CONTROL, KEYBD_EVENT_FLAGS::default()),
-                make_keybd(VIRTUAL_KEY(0x56), KEYBD_EVENT_FLAGS::default()),
-                make_keybd(VIRTUAL_KEY(0x56), KEYEVENTF_KEYUP),
-                make_keybd(VK_CONTROL, KEYEVENTF_KEYUP),
-            ];
-            return win_send_input(&ctrl_v);
+            return Ok(());
         }
         #[cfg(target_os = "macos")]
         {
@@ -1758,7 +1727,6 @@ impl NativeRuntime {
             {
                 return Err(NativeError);
             }
-            let [down, up] = mac_key_events(0x09, MAC_FLAG_COMMAND, None)?;
             let mut child = secure_command("pbcopy")?
                 .stdin(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -1772,8 +1740,7 @@ impl NativeRuntime {
             if !written || !status.success() {
                 return Err(NativeError);
             }
-            mac_post_event(&down)?;
-            mac_post_event(&up)
+            Ok(())
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         Err(NativeError)
@@ -4724,14 +4691,14 @@ impl<E: Executor> Engine<E> {
                 );
                 let after = observe();
                 let expected_target_fingerprint_hash = match &request.target {
-                    TargetRef::Element { target } => Some(target.fingerprint_hash.clone()),
+                    TargetRef::Element { target } => Some(target.fingerprint_hash.as_str()),
                     _ => None,
                 };
                 let (mut effect, mut warnings) = verify(
                     &request.verification,
                     before.as_ref(),
                     after.as_ref().ok().and_then(Option::as_ref),
-                    expected_target_fingerprint_hash.as_deref(),
+                    expected_target_fingerprint_hash,
                 );
                 let post_dispatch_boundary_unknown = cancellation.is_cancelled()
                     || now_ms() >= effect_deadline_at_ms
@@ -6537,6 +6504,10 @@ impl NativeExecutor {
                 if linux_input::keysym_for_name(key).is_none() {
                     return Err(no_effect("unknown key name"));
                 }
+                #[cfg(target_os = "macos")]
+                if mac_key_name_code(key).is_none() {
+                    return Err(no_effect("unknown key name"));
+                }
                 for index in 0..*count {
                     Self::check_partial_dispatch(
                         index,
@@ -6563,9 +6534,22 @@ impl NativeExecutor {
             Action::Paste { text } => {
                 Self::check_before_effect(cancellation, deadline_at_ms)?;
                 Self::preflight_input_text(text)?;
-                self.runtime.paste(text)
+                self.runtime
+                    .write_clipboard(text)
+                    .map_err(ambiguous_dispatch)?;
+                Self::check_after_effect(cancellation, deadline_at_ms)?;
+                let modifier = if cfg!(target_os = "macos") {
+                    "command"
+                } else {
+                    "ctrl"
+                };
+                self.runtime.hotkey(&[modifier, "v"])
             }
             Action::Hotkey { keys } => {
+                #[cfg(target_os = "macos")]
+                if keys.last().and_then(|key| mac_key_name_code(key)).is_none() {
+                    return Err(no_effect("unknown key name"));
+                }
                 #[cfg(target_os = "linux")]
                 if keys
                     .iter()
@@ -7611,15 +7595,22 @@ fn verify(
             Effect::ExecutedUnverified,
             vec!["post-action observation did not change".to_string()],
         ),
-        (VerificationPolicy::TargetValueHash { sha256 }, Some((before, after)))
-            if after.state.get("value_hash").and_then(Value::as_str) == Some(sha256.as_str())
-                && before.evidence.target_fingerprint_hash.is_some()
-                && before.evidence.target_fingerprint_hash
-                    == after.evidence.target_fingerprint_hash
-                && before.evidence.target_fingerprint_hash.as_deref()
-                    == expected_target_fingerprint_hash
-                && before.evidence.display_geometry_hash
-                    == after.evidence.display_geometry_hash =>
+        (_, Some((before, after)))
+            if expected_target_fingerprint_hash.is_none()
+                || before.evidence.target_fingerprint_hash.as_deref()
+                    != expected_target_fingerprint_hash
+                || after.evidence.target_fingerprint_hash.as_deref()
+                    != expected_target_fingerprint_hash
+                || before.evidence.display_geometry_hash
+                    != after.evidence.display_geometry_hash =>
+        {
+            (
+                Effect::ExecutedUnverified,
+                vec!["could not confirm the same target and display geometry".to_string()],
+            )
+        }
+        (VerificationPolicy::TargetValueHash { sha256 }, Some((_, after)))
+            if after.state.get("value_hash").and_then(Value::as_str) == Some(sha256.as_str()) =>
         {
             (Effect::Verified, Vec::new())
         }
@@ -7627,15 +7618,8 @@ fn verify(
             Effect::ExecutedUnverified,
             vec!["target value hash did not match the expected value".to_string()],
         ),
-        (VerificationPolicy::TargetState { expected }, Some((before, after)))
-            if &after.state == expected
-                && before.evidence.target_fingerprint_hash.is_some()
-                && before.evidence.target_fingerprint_hash
-                    == after.evidence.target_fingerprint_hash
-                && before.evidence.target_fingerprint_hash.as_deref()
-                    == expected_target_fingerprint_hash
-                && before.evidence.display_geometry_hash
-                    == after.evidence.display_geometry_hash =>
+        (VerificationPolicy::TargetState { expected }, Some((_, after)))
+            if &after.state == expected =>
         {
             (Effect::Verified, Vec::new())
         }
@@ -8936,6 +8920,17 @@ mod tests {
         std::fs::remove_file(parent).unwrap();
         std::fs::create_dir_all(&marker).unwrap();
         assert!(!super::global_input_allowed_with_env(get_env));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn input_guard_mac_key_names_never_fall_back_to_a_prefix() {
+        for key in ["quit", "Enter", "f13", "foo", ""] {
+            assert_eq!(super::mac_key_name_code(key), None);
+        }
+        for (key, code) in [("q", 0x0c), ("Q", 0x0c), ("enter", 0x24), ("f12", 0x6f)] {
+            assert_eq!(super::mac_key_name_code(key), Some(code));
+        }
     }
 
     #[cfg(target_os = "macos")]

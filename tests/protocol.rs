@@ -851,7 +851,13 @@ fn matching_state_on_a_replaced_target_is_not_verified() {
         .execute(&request("replaced-target"), &CancellationToken::default())
         .expect("typed execution");
 
-    assert!(matches!(terminal(&report), Terminal::OutcomeUnknown { .. }));
+    let Terminal::OutcomeUnknown { receipt, .. } = terminal(&report) else {
+        panic!("expected unknown outcome");
+    };
+    assert_eq!(
+        receipt.warnings,
+        ["could not confirm the same target and display geometry"]
+    );
 }
 
 #[test]

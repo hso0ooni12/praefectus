@@ -2,7 +2,7 @@ use praefectus::{DenyAuthority, Engine, NativeExecutor};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    let ledger = directory.path().join("operations.jsonl");
+    let ledger = directory.path().join("state").join("operations.jsonl");
     let engine = Engine::new(NativeExecutor::default(), ledger, DenyAuthority);
     let capabilities = engine.capabilities()?;
     println!("platform={}", capabilities.platform);

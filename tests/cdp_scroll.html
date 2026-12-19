@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CDP scroll range checks</title>
+<body>
+<script src="../src/cdp_scroll.js"></script>
+<script>
+// Measure each real browser range independently of the executor's CSS rules.
+let cases = 0;
+for (const writingMode of ['horizontal-tb', 'vertical-lr', 'vertical-rl', 'sideways-lr', 'sideways-rl'])
+for (const direction of ['ltr', 'rtl'])
+for (const flexDirection of ['row', 'row-reverse', 'column', 'column-reverse'])
+for (const flexWrap of ['nowrap', 'wrap-reverse']) {
+    const box = document.createElement('div');
+    Object.assign(box.style, {display: 'flex', writingMode, direction, flexDirection, flexWrap,
+        overflow: 'auto', width: '200px', height: '200px'});
+    box.innerHTML = '<div style="flex:none;width:800px;height:800px"></div>';
+    document.body.append(box);
+    for (const [axis, offset, back, forward] of [
+        ['x', 'scrollLeft', 'left', 'right'], ['y', 'scrollTop', 'up', 'down']
+    ]) {
+        box[offset] = -9999;
+        const min = box[offset];
+        box[offset] = 9999;
+        const max = box[offset];
+        if (max === min) throw Error('Missing overflow');
+        for (const start of [min, min + 50, (min + max) / 2, max - 50, max])
+        for (const delta of [-100, 100]) {
+            box[offset] = start;
+            const probe = scrollElement.call(box);
+            const expected = Math.min(max, Math.max(min, start + delta));
+            const moved = start !== expected;
+            const result = scrollElement.call(box, axis, delta);
+            if (probe[delta < 0 ? back : forward] !== moved || result.eligible !== moved || box[offset] !== expected) {
+                throw Error([writingMode, direction, flexDirection, flexWrap, axis, start, delta, expected, box[offset]].join(' '));
+            }
+            cases++;
+        }
+    }
+    box.remove();
+}
+const zoomed = document.createElement('div');
+zoomed.style.cssText = 'overflow:auto;zoom:1.25;height:200px';
+zoomed.innerHTML = '<div style="height:801.4px"></div>';
+document.body.append(zoomed);
+zoomed.scrollTop = 9999;
+const end = zoomed.scrollTop;
+if (!scrollElement.call(zoomed).up || !scrollElement.call(zoomed, 'y', -100).eligible ||
+    Math.abs(end - zoomed.scrollTop - 100) > 0.001) throw Error('Cannot return from zoomed endpoint');
+cases++;
+document.body.textContent = `Passed ${cases} scroll checks`;
+</script>

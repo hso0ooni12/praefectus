@@ -34,11 +34,10 @@ const STABILITY_WAIT_SLICE: Duration = Duration::from_millis(2);
 const STABILITY_TOLERANCE_CSS_PX: f64 = 0.25;
 const SCROLL_DELTA_CSS_PX: i64 = 100;
 const PROBE_FUNCTION: &str = r#"function(){const hash=b=>{let h=[1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225],k=[1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298],n=(b.length+72)&~63,m=new Uint8Array(n),w=new Uint32Array(64);m.set(b);m[b.length]=128;let z=b.length*8;m[n-4]=z>>>24;m[n-3]=z>>>16;m[n-2]=z>>>8;m[n-1]=z;for(let o=0;o<n;o+=64){for(let i=0;i<16;i++)w[i]=(m[o+4*i]<<24|m[o+4*i+1]<<16|m[o+4*i+2]<<8|m[o+4*i+3])>>>0;for(let i=16;i<64;i++){let x=w[i-15],y=w[i-2],a=(x>>>7|x<<25)^(x>>>18|x<<14)^x>>>3,c=(y>>>17|y<<15)^(y>>>19|y<<13)^y>>>10;w[i]=(w[i-16]+a+w[i-7]+c)>>>0}let[a,c,d,e,f,g,j,l]=h;for(let i=0;i<64;i++){let q=(f>>>6|f<<26)^(f>>>11|f<<21)^(f>>>25|f<<7),u=(f&g)^(~f&j),v=(l+q+u+k[i]+w[i])>>>0,x=(a>>>2|a<<30)^(a>>>13|a<<19)^(a>>>22|a<<10),y=(a&c)^(a&d)^(c&d),t=(x+y)>>>0;l=j;j=g;g=f;f=(e+v)>>>0;e=d;d=c;c=a;a=(v+t)>>>0}h=[(h[0]+a)>>>0,(h[1]+c)>>>0,(h[2]+d)>>>0,(h[3]+e)>>>0,(h[4]+f)>>>0,(h[5]+g)>>>0,(h[6]+j)>>>0,(h[7]+l)>>>0]}return h.map(x=>x.toString(16).padStart(8,"0")).join("")},s=getComputedStyle(this),r=this.getBoundingClientRect(),input=this instanceof HTMLInputElement&&["text","search","email","tel","url","password"].includes(this.type),editable=(input||this instanceof HTMLTextAreaElement||this.isContentEditable)&&!this.readOnly,v=input||this instanceof HTMLTextAreaElement?this.value:(this.isContentEditable?this.textContent:null);let valueHash=null,valueLength=null,valueTooLarge=false;if(v!==null){const b=new TextEncoder().encode(v);valueLength=b.length;if(b.length<=65536)valueHash=hash(b);else valueTooLarge=true}return{connected:this.isConnected,visible:s.display!=="none"&&s.visibility!=="hidden"&&s.visibility!=="collapse"&&Number(s.opacity)>0&&r.width>0&&r.height>0,enabled:!this.matches(":disabled"),receives:s.pointerEvents!=="none",editable,active:document.activeElement===this,valueHash,valueLength,valueTooLarge}}"#;
-const PROTECTED_PROBE_FUNCTION: &str = r#"function(){const s=getComputedStyle(this),r=this.getBoundingClientRect(),input=this instanceof HTMLInputElement&&["text","search","email","tel","url","password"].includes(this.type),editable=(input||this instanceof HTMLTextAreaElement||this.isContentEditable)&&!this.readOnly;return{connected:this.isConnected,visible:s.display!=="none"&&s.visibility!=="hidden"&&s.visibility!=="collapse"&&Number(s.opacity)>0&&r.width>0&&r.height>0,enabled:!this.matches(":disabled"),receives:s.pointerEvents!=="none",editable,active:document.activeElement===this,valueHash:null,valueLength:null,valueTooLarge:false}}"#;
-const SCROLL_PROBE_FUNCTION: &str = r#"function(){const s=getComputedStyle(this),r=this.getBoundingClientRect(),x=["auto","scroll","overlay"].includes(s.overflowX),y=["auto","scroll","overlay"].includes(s.overflowY);return{connected:this.isConnected,visible:s.display!=="none"&&s.visibility!=="hidden"&&s.visibility!=="collapse"&&Number(s.opacity)>0&&r.width>0&&r.height>0,enabled:!this.matches(":disabled"),receives:s.pointerEvents!=="none",up:y&&this.scrollTop>0,down:y&&this.scrollTop+this.clientHeight<this.scrollHeight,left:x&&this.scrollLeft>0,right:x&&this.scrollLeft+this.clientWidth<this.scrollWidth,top:this.scrollTop,leftOffset:this.scrollLeft}}"#;
-const SCROLL_EFFECT_FUNCTION: &str = r#"function(axis,delta){const s=getComputedStyle(this),r=this.getBoundingClientRect(),allowed=axis==="x"?["auto","scroll","overlay"].includes(s.overflowX):["auto","scroll","overlay"].includes(s.overflowY),connected=this.isConnected,visible=s.display!=="none"&&s.visibility!=="hidden"&&s.visibility!=="collapse"&&Number(s.opacity)>0&&r.width>0&&r.height>0,enabled=!this.matches(":disabled"),receives=s.pointerEvents!=="none",before=axis==="x"?this.scrollLeft:this.scrollTop,maximum=axis==="x"?Math.max(0,this.scrollWidth-this.clientWidth):Math.max(0,this.scrollHeight-this.clientHeight),intended=Math.min(maximum,Math.max(0,before+delta));if(!connected||!visible||!enabled||!receives||!allowed||!Number.isFinite(before)||!Number.isFinite(intended)||intended===before)return{eligible:false};if(axis==="x")this.scrollLeft=intended;else this.scrollTop=intended;const after=axis==="x"?this.scrollLeft:this.scrollTop;return{eligible:true,before,intended,after}}"#;
+const PROTECTED_PROBE_FUNCTION: &str = r#"function(){const s=getComputedStyle(this),r=this.getBoundingClientRect();return{connected:this.isConnected,visible:s.display!=="none"&&s.visibility!=="hidden"&&s.visibility!=="collapse"&&Number(s.opacity)>0&&r.width>0&&r.height>0,enabled:!this.matches(":disabled"),receives:s.pointerEvents!=="none",editable:false,active:document.activeElement===this,valueHash:null,valueLength:null,valueTooLarge:false}}"#;
+const SCROLL_FUNCTION: &str = include_str!("cdp_scroll.js");
 const INVOKE_EFFECT_FUNCTION: &str = r#"function(){const s=getComputedStyle(this),r=this.getBoundingClientRect(),eligible=this instanceof HTMLElement&&this.isConnected&&s.display!=="none"&&s.visibility!=="hidden"&&s.visibility!=="collapse"&&Number(s.opacity)>0&&r.width>0&&r.height>0&&!this.matches(":disabled");if(!eligible)return{eligible:false};HTMLElement.prototype.click.call(this);return{eligible:true}}"#;
-const SET_VALUE_EFFECT_FUNCTION: &str = r#"function(value){const s=getComputedStyle(this),r=this.getBoundingClientRect(),input=this instanceof HTMLInputElement&&["text","search","email","tel","url","password"].includes(this.type),textarea=this instanceof HTMLTextAreaElement,editable=(input||textarea||this.isContentEditable)&&!this.readOnly;if(!this.isConnected||s.display==="none"||s.visibility==="hidden"||s.visibility==="collapse"||Number(s.opacity)<=0||r.width<=0||r.height<=0||this.matches(":disabled")||!editable)return{eligible:false};if(input)Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(this,value);else if(textarea)Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(this,value);else this.textContent=value;this.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:value}));this.dispatchEvent(new Event("change",{bubbles:true}));return{eligible:true}}"#;
+const SET_VALUE_EFFECT_FUNCTION: &str = r#"function(value){if(this instanceof HTMLInputElement&&this.type==="password")return{eligible:false};const s=getComputedStyle(this),r=this.getBoundingClientRect(),input=this instanceof HTMLInputElement&&["text","search","email","tel","url"].includes(this.type),textarea=this instanceof HTMLTextAreaElement,editable=(input||textarea||this.isContentEditable)&&!this.readOnly;if(!this.isConnected||s.display==="none"||s.visibility==="hidden"||s.visibility==="collapse"||Number(s.opacity)<=0||r.width<=0||r.height<=0||this.matches(":disabled")||!editable)return{eligible:false};if(input)Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(this,value);else if(textarea)Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(this,value);else this.textContent=value;this.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:value}));this.dispatchEvent(new Event("change",{bubbles:true}));return{eligible:true}}"#;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CdpConfig {
@@ -620,11 +619,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
                 "Runtime.callFunctionOn",
                 json!({
                     "objectId": object_id.id,
-                    "functionDeclaration": if node.protected {
-                        PROTECTED_PROBE_FUNCTION
-                    } else {
-                        PROBE_FUNCTION
-                    },
+                    "functionDeclaration": probe_function(node.protected),
                     "awaitPromise": true,
                     "returnByValue": true,
                 }),
@@ -786,11 +781,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
         cancellation: &CancellationToken,
         deadline_at_ms: i64,
     ) -> Result<Value, DispatchError> {
-        let function = if options.protected && !options.reveal_value {
-            PROTECTED_PROBE_FUNCTION
-        } else {
-            PROBE_FUNCTION
-        };
+        let function = probe_function(options.protected);
         let response = if options.effect_started {
             self.effect_command(
                 "Runtime.callFunctionOn",
@@ -902,7 +893,6 @@ impl<C: CdpChannel> CdpExecutor<C> {
             &object_id.id,
             EffectProbe {
                 protected: target.protected,
-                reveal_value: false,
                 effect_started: false,
             },
             cancellation,
@@ -971,7 +961,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id.id,
-                "functionDeclaration": SCROLL_PROBE_FUNCTION,
+                "functionDeclaration": SCROLL_FUNCTION,
                 "returnByValue": true,
             }),
             cancellation,
@@ -1053,7 +1043,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id.id,
-                "functionDeclaration": SCROLL_PROBE_FUNCTION,
+                "functionDeclaration": SCROLL_FUNCTION,
                 "returnByValue": true,
             }),
             cancellation,
@@ -1074,7 +1064,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id.id,
-                "functionDeclaration": SCROLL_EFFECT_FUNCTION,
+                "functionDeclaration": SCROLL_FUNCTION,
                 "arguments": [{"value": axis}, {"value": delta}],
                 "returnByValue": true,
             }),
@@ -1113,7 +1103,7 @@ impl<C: CdpChannel> CdpExecutor<C> {
             Direction::Up | Direction::Left => after < before,
             Direction::Down | Direction::Right => after > before,
         };
-        if after != intended || !moved_in_direction {
+        if after != intended || !moved_in_direction || (after - before).abs() > delta.abs() as f64 {
             return Err(unknown("browser scroll verification failed"));
         }
         Ok(success_receipt())
@@ -1141,7 +1131,6 @@ impl<C: CdpChannel> CdpExecutor<C> {
             &object_id.id,
             EffectProbe {
                 protected: target.protected,
-                reveal_value: false,
                 effect_started: false,
             },
             cancellation,
@@ -1194,7 +1183,6 @@ impl<C: CdpChannel> CdpExecutor<C> {
             &object_id.id,
             EffectProbe {
                 protected: target.protected,
-                reveal_value: true,
                 effect_started: true,
             },
             cancellation,
@@ -1232,7 +1220,6 @@ struct LiveProbe {
 
 struct EffectProbe {
     protected: bool,
-    reveal_value: bool,
     effect_started: bool,
 }
 
@@ -2065,7 +2052,8 @@ fn ax_semantics(node: &Value) -> Result<AxSemantics, CdpError> {
     let hidden = ax_bool_property(node, "hidden").unwrap_or(false);
     let disabled = ax_bool_property(node, "disabled").unwrap_or(false);
     let readonly = ax_bool_property(node, "readonly").unwrap_or(false);
-    let editable = !readonly
+    let editable = !protected
+        && !readonly
         && (ax_property(node, "editable").is_some()
             || matches!(role.as_str(), "textbox" | "searchbox"));
     let invokable = matches!(
@@ -2244,6 +2232,20 @@ fn redacted_name(value: &str) -> Option<String> {
         .take(1_024)
         .collect::<String>();
     (!value.is_empty()).then_some(value)
+}
+
+fn probe_function(protected: bool) -> &'static str {
+    // The DOM input type can change after the accessibility snapshot.
+    static LIVE_PROBE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"function(){{return (this instanceof HTMLInputElement && this.type==="password" ? ({PROTECTED_PROBE_FUNCTION}) : ({PROBE_FUNCTION})).call(this)}}"#
+        )
+    });
+    if protected {
+        PROTECTED_PROBE_FUNCTION
+    } else {
+        &LIVE_PROBE
+    }
 }
 
 fn redacted_probe(mut value: Value, protected: bool) -> Value {
@@ -3264,7 +3266,7 @@ mod tests {
         assert_eq!(observation.elements.len(), 1);
         assert_eq!(observation.elements[0].tag, "e0");
         assert_eq!(observation.elements[0].name.as_deref(), Some("[redacted]"));
-        assert!(observation.elements[0].actionability.editable);
+        assert!(!observation.elements[0].actionability.editable);
         assert!(!observation.elements[0].actionability.stable);
         assert!(!observation.elements[0].actionability.receives_events);
         let target = observation.target("e0").expect("target");
@@ -3649,7 +3651,7 @@ mod tests {
         let effect = &channel.parameters[channel.parameters.len() - 2];
         assert_eq!(
             effect.get("functionDeclaration").and_then(Value::as_str),
-            Some(SCROLL_EFFECT_FUNCTION)
+            Some(SCROLL_FUNCTION)
         );
         assert_eq!(
             effect.pointer("/arguments/0/value").and_then(Value::as_str),
@@ -3663,10 +3665,8 @@ mod tests {
             channel
                 .parameters
                 .iter()
-                .filter(|parameters| parameters
-                    .get("functionDeclaration")
-                    .and_then(Value::as_str)
-                    == Some(SCROLL_EFFECT_FUNCTION))
+                .filter(|params| params["functionDeclaration"] == SCROLL_FUNCTION
+                    && params.get("arguments").is_some())
                 .count(),
             1
         );
@@ -3753,12 +3753,43 @@ mod tests {
                     .expect("channel")
                     .parameters
                     .iter()
-                    .any(|parameters| parameters
-                        .get("functionDeclaration")
-                        .and_then(Value::as_str)
-                        == Some(SCROLL_EFFECT_FUNCTION))
+                    .any(|params| params["functionDeclaration"] == SCROLL_FUNCTION
+                        && params.get("arguments").is_some())
             );
         }
+    }
+
+    #[test]
+    fn scroll_rejects_overshoot_on_negative_offsets() {
+        let (executor, resolved) = resolved_scroll();
+        let mut responses =
+            scroll_pre_effect_responses(7, live_ax("list", "Feed", false, json!({})));
+        for probe in responses.iter_mut().flatten() {
+            if let Some(state) = probe.pointer_mut("/result/value") {
+                state["right"] = json!(true);
+                state["leftOffset"] = json!(-350);
+            }
+        }
+        responses.push(Ok(scroll_effect_result(true, -350.0, 0.0, 0.0)));
+        executor
+            .channel
+            .lock()
+            .expect("channel")
+            .responses
+            .extend(responses);
+        let error = executor
+            .dispatch(
+                &Action::Scroll {
+                    direction: Direction::Right,
+                    amount: 1,
+                },
+                &resolved,
+                &VerificationPolicy::None,
+                &CancellationToken::default(),
+                i64::MAX,
+            )
+            .expect_err("movement exceeded one step");
+        assert_eq!(error.effect, EffectKnowledge::Unknown);
     }
 
     #[test]
@@ -3821,7 +3852,7 @@ mod tests {
 
     #[test]
     fn set_value_post_send_failure_is_unknown() {
-        let executor = CdpExecutor::new(config(), channel()).expect("executor");
+        let executor = CdpExecutor::new(config(), editable_channel(false)).expect("executor");
         let observation = executor
             .semantic_observation(&CancellationToken::default(), i64::MAX)
             .expect("observation");
@@ -3850,7 +3881,7 @@ mod tests {
             Ok(live_ax(
                 "textbox",
                 "secret",
-                true,
+                false,
                 json!({"name":"editable","value":{"value":"plaintext"}}),
             )),
             Err(CdpChannelError::AfterSend),
@@ -3886,7 +3917,7 @@ mod tests {
 
     #[test]
     fn set_value_uses_one_target_bound_effect_without_global_input() {
-        let executor = CdpExecutor::new(config(), channel()).expect("executor");
+        let executor = CdpExecutor::new(config(), editable_channel(false)).expect("executor");
         let observation = executor
             .semantic_observation(&CancellationToken::default(), i64::MAX)
             .expect("observation");
@@ -3906,7 +3937,7 @@ mod tests {
             Ok(live_ax(
                 "textbox",
                 "secret",
-                true,
+                false,
                 json!({"name":"editable","value":{"value":"plaintext"}}),
             )),
             Ok(json!({"result":{"value":{"eligible":true}}})),
@@ -3955,7 +3986,16 @@ mod tests {
 
     #[test]
     fn engine_verifies_set_value_from_redacted_hash() {
-        let (_listener, executor) = live_shared_executor(editable_channel(false));
+        check_engine_set_value(false);
+    }
+
+    #[test]
+    fn engine_rejects_protected_set_value_before_effect() {
+        check_engine_set_value(true);
+    }
+
+    fn check_engine_set_value(protected: bool) {
+        let (_listener, executor) = live_shared_executor(editable_channel(protected));
         let observation = executor
             .semantic_observation(&CancellationToken::default(), i64::MAX)
             .expect("observation");
@@ -3974,7 +4014,7 @@ mod tests {
             Ok(live_ax(
                 "textbox",
                 "secret",
-                false,
+                protected,
                 json!({"name":"editable","value":{"value":"plaintext"}}),
             )),
             Ok(frame.clone()),
@@ -3985,7 +4025,7 @@ mod tests {
             Ok(live_ax(
                 "textbox",
                 "secret",
-                false,
+                protected,
                 json!({"name":"editable","value":{"value":"plaintext"}}),
             )),
             Ok(json!({"result":{"value":{"eligible":true}}})),
@@ -3997,7 +4037,7 @@ mod tests {
             Ok(live_ax(
                 "textbox",
                 "secret",
-                false,
+                protected,
                 json!({"name":"editable","value":{"value":"plaintext"}}),
             )),
         ]);
@@ -4013,17 +4053,33 @@ mod tests {
         );
         let directory = tempfile::tempdir().expect("temporary directory");
         crate::restrict_directory(directory.path()).expect("restrict temporary directory");
-        let report = Engine::new(
+        let engine = Engine::new(
             executor,
             directory.path().join("ledger.jsonl"),
             AllowAuthority,
-        )
-        .execute(&request, &CancellationToken::default())
-        .expect("execution");
-        assert!(matches!(
-            report.acknowledgements.last().map(|ack| &ack.state),
-            Some(AckState::Terminal { terminal })
-                if matches!(terminal.as_ref(), Terminal::Succeeded { .. })
-        ));
+        );
+        let report = engine
+            .execute(&request, &CancellationToken::default())
+            .expect("execution");
+        if protected {
+            assert!(matches!(
+                report.terminal(),
+                Some(Terminal::Rejected {
+                    code: FailureCode::Unsupported,
+                    ..
+                })
+            ));
+            let channel = engine.executor.channel.lock().expect("channel");
+            assert!(
+                !channel
+                    .parameters
+                    .iter()
+                    .any(|params| params["functionDeclaration"] == SET_VALUE_EFFECT_FUNCTION)
+            );
+        } else {
+            assert!(
+                matches!(report.terminal(), Some(Terminal::Succeeded { receipt }) if receipt.effect == crate::Effect::Verified)
+            );
+        }
     }
 }

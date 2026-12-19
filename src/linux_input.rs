@@ -239,7 +239,7 @@ pub(crate) fn paste_available() -> bool {
     secure_command("xclip").is_ok()
 }
 
-pub(crate) fn native_paste(text: &str) -> Result<(), NativeError> {
+pub(crate) fn write_clipboard(text: &str) -> Result<(), NativeError> {
     if text.contains('\0') {
         return Err(NativeError);
     }
@@ -261,7 +261,7 @@ pub(crate) fn native_paste(text: &str) -> Result<(), NativeError> {
     if !status.status.success() {
         return Err(NativeError);
     }
-    native_hotkey(&["ctrl", "v"])
+    Ok(())
 }
 
 pub(crate) fn native_hotkey(keys: &[&str]) -> Result<(), NativeError> {

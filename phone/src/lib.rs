@@ -192,22 +192,58 @@ pub struct IphoneSession {
     pub native_input: bool,
 }
 
+const DISPLAY_SERVICE: &str = "com.apple.coredevice.displayservice";
+const UNIVERSAL: &str = "com.apple.coredevice.hid.universalhidservice";
+const INDIGO: &str = "com.apple.coredevice.hid.indigo";
+
 impl IphoneSession {
-    fn has_pasteboard(&self) -> bool {
-        self.services
-            .iter()
-            .any(|s| s == "com.apple.coredevice.pasteboardservice")
+    fn has(&self, service: &str) -> bool {
+        self.services.iter().any(|s| s == service)
     }
 
-    fn input_actions(&self) -> Vec<String> {
-        if !self.native_input {
-            return Vec::new();
+    fn has_pasteboard(&self) -> bool {
+        self.has("com.apple.coredevice.pasteboardservice")
+    }
+
+    fn input_actions(&self, display: Option<i64>) -> Vec<String> {
+        let stream = self.has(DISPLAY_SERVICE);
+        let universal = self.has(UNIVERSAL);
+        let indigo = self.has(INDIGO);
+        let mut actions = Vec::new();
+        let touch = if display.is_some_and(|id| id > 1) {
+            indigo
+        } else {
+            universal
+        };
+        if stream && touch {
+            actions.extend(["click", "drag", "scroll"]);
         }
-        ["click", "drag", "scroll", "press", "type_text", "hotkey"]
-            .into_iter()
-            .chain(self.has_pasteboard().then_some("paste"))
-            .map(str::to_string)
-            .collect()
+        if indigo || (stream && universal) {
+            actions.push("press");
+        }
+        if stream && universal && (indigo || self.has_pasteboard()) {
+            actions.push("type_text");
+        }
+        if stream && indigo {
+            actions.push("hotkey");
+        }
+        if stream && universal && self.has_pasteboard() {
+            actions.push("paste");
+        }
+        actions.into_iter().map(str::to_string).collect()
+    }
+
+    fn supports_input(&self, action: &Action, display: Option<i64>) -> bool {
+        if is_home(action) {
+            return self.has(INDIGO);
+        }
+        if !self.has(DISPLAY_SERVICE) {
+            return false;
+        }
+        if indigo_only(action, contact_display(display, action)) {
+            return self.has(INDIGO);
+        }
+        self.has(UNIVERSAL) && (!direct_text(action) || self.has(INDIGO))
     }
 }
 
@@ -522,13 +558,9 @@ impl IphoneExecutor {
         })?;
         let mut services: Vec<_> = device.rsd.services.keys().cloned().collect();
         services.sort();
-        let native_input = [
-            "com.apple.coredevice.displayservice",
-            "com.apple.coredevice.hid.universalhidservice",
-            "com.apple.coredevice.hid.indigo",
-        ]
-        .iter()
-        .all(|name| device.rsd.services.contains_key(*name));
+        let native_input = device.rsd.services.contains_key(INDIGO)
+            || (device.rsd.services.contains_key(DISPLAY_SERVICE)
+                && device.rsd.services.contains_key(UNIVERSAL));
         let session = IphoneSession {
             device_id: device.rsd.uuid.clone(),
             services,
@@ -1032,26 +1064,19 @@ fn link_request(bundle: &str, url: &str) -> Result<plist::Dictionary, ProtocolEr
 
 impl Executor for IphoneExecutor {
     fn capabilities(&self) -> Result<Capabilities, ProtocolError> {
-        let mut actions = if global_input_allowed() {
-            self.session().input_actions()
+        let allowed = global_input_allowed();
+        let device = self.0.device.lock().map_err(|_| service_error())?;
+        let mut actions = if allowed {
+            self.session()
+                .input_actions(device.display.as_ref().map(|(_, id)| *id))
         } else {
             Vec::new()
         };
-        if self
-            .session()
-            .services
-            .iter()
-            .any(|s| s == "com.apple.coredevice.appservice")
-            && global_input_allowed()
-        {
+        if allowed && self.session().has("com.apple.coredevice.appservice") {
             actions.push("application".into());
             actions.push("open".into());
         }
-        let geometry = self
-            .0
-            .device
-            .lock()
-            .map_err(|_| service_error())?
+        let geometry = device
             .last
             .as_ref()
             .map(|last| last.display_geometry_hash.clone())
@@ -1073,7 +1098,7 @@ impl Executor for IphoneExecutor {
             permissions: [
                 ("paired_device".into(), true),
                 ("native_capture".into(), true),
-                ("global_input".into(), global_input_allowed()),
+                ("global_input".into(), allowed),
             ]
             .into(),
         })
@@ -1218,6 +1243,14 @@ impl Executor for IphoneExecutor {
                     "iPhone action requires a fenced coordinate".into(),
                 ));
             };
+            if !self
+                .session()
+                .supports_input(action, device.display.as_ref().map(|(_, id)| *id))
+            {
+                return Err(ProtocolError::InvalidRequest(
+                    "missing iPhone input service".into(),
+                ));
+            }
             let record = device.last.clone().ok_or_else(stale)?;
             let point = validate_fence(&record, &record, target)?;
             swipe_destination(action, &point, &record)?;
@@ -1229,7 +1262,9 @@ impl Executor for IphoneExecutor {
             check_protocol_boundary(cancellation, deadline)?;
             let fallback_allowed =
                 is_home(action) || dynamic_input(action, device.allow_dynamic_input);
-            if fallback_allowed
+            if !self.session().has(DISPLAY_SERVICE) {
+                fallback_chain.push("iphone_hid_without_stream".into());
+            } else if fallback_allowed
                 && device
                     .media_failed_at
                     .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
@@ -1590,7 +1625,7 @@ impl HidContact {
 enum IndigoKey {
     Home,
     Keyboard(u64),
-    Contact { display: u64, x: i64, y: i64 },
+    Contact { display: u64, x: f64, y: f64 },
 }
 
 struct IndigoInput {
@@ -1622,7 +1657,7 @@ impl IndigoInput {
             IndigoKey::Contact { display, x, y } => {
                 self.client
                     .send_digitizer(
-                        (x as f64, y as f64),
+                        (x, y),
                         None,
                         match state {
                             ButtonState::Down => DigitizerEventType::Start,
@@ -1659,15 +1694,18 @@ impl IndigoInput {
             return Err(service_error());
         };
         let (start_x, start_y) = (*x, *y);
-        let (dx, dy) = (destination.x - start_x, destination.y - start_y);
+        let (dx, dy) = (
+            destination.x as f64 - start_x,
+            destination.y as f64 - start_y,
+        );
         for i in 1..=20 {
             tokio::time::sleep(Duration::from_millis(10)).await;
             check_protocol_boundary(cancellation, deadline)?;
-            *x = start_x + dx * i / 20;
-            *y = start_y + dy * i / 20;
+            *x = start_x + dx * f64::from(i) / 20.0;
+            *y = start_y + dy * f64::from(i) / 20.0;
             self.client
                 .send_digitizer(
-                    (*x as f64, *y as f64),
+                    (*x, *y),
                     None,
                     DigitizerEventType::Position,
                     DigitizerEdge::None,
@@ -1729,6 +1767,13 @@ fn contact_display(display: Option<i64>, action: &Action) -> Option<u64> {
     }
 }
 
+fn indigo_only(action: &Action, contact_display: Option<u64>) -> bool {
+    contact_display.is_some()
+        || is_home(action)
+        || address_shortcut(action)
+        || matches!(action, Action::Press { key, .. } if key == "return")
+}
+
 async fn perform(
     device: &mut Device,
     action: &Action,
@@ -1740,10 +1785,7 @@ async fn perform(
 ) -> Result<(), ProtocolError> {
     // Open the required services before the final frame check.
     let contact_display = contact_display(device.display.as_ref().map(|(_, id)| *id), action);
-    let indigo_only = contact_display.is_some()
-        || is_home(action)
-        || address_shortcut(action)
-        || matches!(action, Action::Press { key, .. } if key == "return");
+    let indigo_only = indigo_only(action, contact_display);
     let touch: Option<UniversalHidServiceClient<Wire>> = if indigo_only {
         None
     } else {
@@ -1784,8 +1826,8 @@ async fn perform(
         if let Some(display) = contact_display {
             let key = IndigoKey::Contact {
                 display,
-                x: point.x,
-                y: point.y,
+                x: point.x as f64,
+                y: point.y as f64,
             };
             if let Some(duration) = click_duration(action) {
                 return input.hold(key, duration).await;
@@ -2690,8 +2732,8 @@ mod tests {
                 let (input, mut secondary) = indigo_wire().await;
                 let key = IndigoKey::Contact {
                     display: 2,
-                    x: 75,
-                    y: 450,
+                    x: 75.0,
+                    y: 450.0,
                 };
                 let (mut down, mut down_wire) = indigo_wire().await;
                 down.send(key, ButtonState::Down).await.unwrap();
@@ -2867,6 +2909,14 @@ mod tests {
                     225,
                     -450,
                 ),
+                (
+                    Action::Drag {
+                        to: screen.target(76, 449).unwrap(),
+                        button: MouseButton::Left,
+                    },
+                    1,
+                    -1,
+                ),
             ] {
                 let (mut input, mut peer) = indigo_wire().await;
                 let drain = tokio::spawn(async move {
@@ -2882,8 +2932,8 @@ mod tests {
                 input
                     .press(IndigoKey::Contact {
                         display: 2,
-                        x: 75,
-                        y: 450,
+                        x: 75.0,
+                        y: 450.0,
                     })
                     .await
                     .unwrap();
@@ -2909,8 +2959,8 @@ mod tests {
                         .client
                         .send_digitizer(
                             (
-                                (75 + i.min(20) * dx / 20) as f64,
-                                (450 + i.min(20) * dy / 20) as f64,
+                                75.0 + f64::from(i.min(20) * dx) / 20.0,
+                                450.0 + f64::from(i.min(20) * dy) / 20.0,
                             ),
                             None,
                             event,
@@ -2923,6 +2973,62 @@ mod tests {
                 drop(expected);
                 assert!(drain.await.unwrap() == reference_bytes.await.unwrap());
             }
+        });
+    }
+
+    #[test]
+    fn cancelled_secondary_drag_lifts_at_last_fractional_position() {
+        use tokio::io::AsyncReadExt;
+
+        async fn expected_events(count: usize) -> Vec<u8> {
+            let (mut expected, mut reference) = indigo_wire().await;
+            for (point, event) in [
+                ((75.0, 450.0), DigitizerEventType::Start),
+                ((75.05, 449.95), DigitizerEventType::Position),
+                ((75.05, 449.95), DigitizerEventType::End),
+            ]
+            .into_iter()
+            .take(count)
+            {
+                expected
+                    .client
+                    .send_digitizer(
+                        point,
+                        None,
+                        event,
+                        DigitizerEdge::None,
+                        DigitizerTarget::Display(2),
+                    )
+                    .await
+                    .unwrap();
+            }
+            drop(expected);
+            let mut events = Vec::new();
+            reference.read_to_end(&mut events).await.unwrap();
+            events
+        }
+
+        Runtime::new().unwrap().block_on(async {
+            let (mut input, mut peer) = indigo_wire().await;
+            input
+                .press(IndigoKey::Contact {
+                    display: 2,
+                    x: 75.0,
+                    y: 450.0,
+                })
+                .await
+                .unwrap();
+            let token = CancellationToken::default();
+            let end = NativePoint { x: 76, y: 449 };
+            let mut actual = vec![0; expected_events(2).await.len()];
+            let (result, ()) = tokio::join!(input.swipe(&end, &token, i64::MAX), async {
+                peer.read_exact(&mut actual).await.unwrap();
+                token.cancel();
+            });
+            assert!(matches!(result, Err(ProtocolError::ObservationCancelled)));
+            IndigoInput::finish(&mut Some(input), false).await;
+            peer.read_to_end(&mut actual).await.unwrap();
+            assert!(actual == expected_events(3).await);
         });
     }
 
@@ -2964,8 +3070,8 @@ mod tests {
                 &[Home][..],
                 &[Contact {
                     display: 2,
-                    x: 103,
-                    y: 944,
+                    x: 103.0,
+                    y: 944.0,
                 }],
                 &[Keyboard(0xe1)],
                 &[Keyboard(0xe1), Keyboard(4)],
@@ -3003,14 +3109,42 @@ mod tests {
     }
 
     #[test]
-    fn hid_without_pasteboard_supports_only_direct_text() {
+    fn partial_input_services_only_offer_available_routes() {
         let mut session = IphoneSession {
             device_id: String::new(),
-            services: Vec::new(),
+            services: vec![INDIGO.into()],
             native_capture: true,
             native_input: true,
         };
-        let actions = session.input_actions();
+        let press = |key: &str| Action::Press {
+            key: key.into(),
+            count: 1,
+            delay_ms: None,
+        };
+        assert_eq!(session.input_actions(None), ["press"]);
+        assert!(session.supports_input(&press("home"), None));
+        assert!(!session.supports_input(&press("return"), None));
+        session.services = vec![DISPLAY_SERVICE.into(), UNIVERSAL.into()];
+        assert_eq!(
+            session.input_actions(None),
+            ["click", "drag", "scroll", "press"]
+        );
+        assert_eq!(session.input_actions(Some(2)), ["press"]);
+        assert!(!session.supports_input(&press("home"), None));
+        assert!(session.supports_input(&press("escape"), None));
+        session.services = vec![DISPLAY_SERVICE.into()];
+        assert!(session.input_actions(None).is_empty());
+    }
+
+    #[test]
+    fn hid_without_pasteboard_supports_only_direct_text() {
+        let mut session = IphoneSession {
+            device_id: String::new(),
+            services: vec![DISPLAY_SERVICE.into(), UNIVERSAL.into(), INDIGO.into()],
+            native_capture: true,
+            native_input: true,
+        };
+        let actions = session.input_actions(None);
         assert!(actions.iter().any(|a| a == "type_text"));
         assert!(!actions.iter().any(|a| a == "paste"));
         let typing = |text, press_return| Action::TypeText {
@@ -3035,7 +3169,7 @@ mod tests {
         session
             .services
             .push("com.apple.coredevice.pasteboardservice".into());
-        assert!(session.input_actions().iter().any(|a| a == "paste"));
+        assert!(session.input_actions(None).iter().any(|a| a == "paste"));
         for action in &fallback {
             assert!(validate_action(action, session.has_pasteboard()).is_ok());
         }

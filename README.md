@@ -41,6 +41,13 @@ The [library example](examples/capabilities.rs) constructs an `Engine` with `Nat
 
 The [signed example](examples/signed_execution.rs) runs without a desktop or phone. It signs a one-row scroll, verifies the change in memory and looks up the result by operation ID. In a real host, derive the target from the current observation with `observation.target(tag)` instead of using the example's test identifiers. Only the host chooses the issuer, key, permissions and deadline.
 
+To copy the signed example into a new Rust project, save it as `examples/signed_execution.rs` and run these commands from your project's root:
+
+```sh
+cargo add praefectus@0.10 ed25519-dalek@3 getrandom@0.4 serde_json@1 hex@0.4 tempfile@3
+cargo run --example signed_execution
+```
+
 `Ok(report)` means the engine returned a report. Check `report.terminal()` for the outcome and `receipt.effect` for verification. A changed snapshot alone cannot verify an action. If the outcome is unknown, check the actual state before deciding what to do next. Never automatically repeat the input.
 
 ## Trust model
@@ -95,7 +102,13 @@ Every semantic target binds its observation generation and expiry, backend prove
 
 ### Browser actions
 
-Browser hosts can opt into `CdpExecutor` with a host-constructed `CdpConfig`. Configuration accepts only an exact IPv4 loopback endpoint and binds one explicit target ID to a live browser PID and process generation. The implementation observes the selected page or webview's root frame through the DOM Snapshot and Accessibility domains, uses an isolated world for fixed actionability probes, and exposes fenced semantic invoke, single-step element scroll, and value actions only after a current observation supplies real display geometry. CDP invoke revalidates the exact root-frame object, document, geometry, accessibility fingerprint, and actionability immediately before one fixed object-bound native HTML activation; it never advertises or dispatches pointer click. CDP scroll requires amount `1` and `VerificationPolicy::None`, revalidates the root-frame target, geometry, exact hit target, and directional scrollability, then runs one fixed internal offset update on the resolved node. It succeeds only when that exact node reaches the intended offset; it does not send wheel input, activate a target, or fall back to caller JavaScript, an ancestor, or another DOM node. `SemanticObservation::target(tag)` is the intended short-tag selection path; CDP dispatch performs its own stricter live actionability and identity checks rather than requiring the generic conservative `route_action` helper. CDP sessions are shared-desktop by default; background invoke, scroll, and value actions require the host to construct an isolated session because the CDP executor has no native foreground or cursor sentinel. CDP configuration is library-only: it is not a CLI or model parameter, it does not accept remote endpoints, and it does not expose arbitrary JavaScript execution.
+The host constructs `CdpExecutor` with a `CdpConfig` that binds an exact IPv4 loopback endpoint and one target ID to a live browser PID and process generation. The CLI and model cannot supply this configuration, remote endpoints or arbitrary JavaScript. Background actions require a host-isolated session because CDP cannot check the desktop's foreground window or cursor.
+
+Observe the root frame of the selected page or webview, then select a target with `SemanticObservation::target(tag)`. CDP uses DOM Snapshot and Accessibility data, real display geometry and fixed probes in an isolated world. Dispatch checks the live target directly, without requiring `route_action`.
+
+- `invoke` rechecks the object, document, geometry, accessibility fingerprint and actionability before native HTML activation. It never sends a pointer click.
+- `scroll` requires `amount: 1` and `VerificationPolicy::None`. It checks the hit target, geometry and direction, then requests at most 100 CSS pixels on that element. If the browser reports a different offset, for example due to scroll snapping, the outcome is unknown. CDP never falls back to wheel input or another element.
+- `set_value` rejects protected fields before writing because their values cannot be verified.
 
 ### Operation recovery
 
