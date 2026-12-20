@@ -115,7 +115,7 @@ impl IphonePairing {
     }
 
     /// Initiate pairing with this device through the host's packet-reflecting VPN.
-    /// The trusted host must run its own non-forwarding tunnel (10.7.0.2 or 10.7.0.0 -> 10.7.0.1).
+    /// The trusted host must run its own non-forwarding tunnel (an address in 10.7.0.0/16 -> 10.7.0.1).
     /// The socket is bound to that tunnel interface; it must never fall back to the LAN.
     /// No caller-selected address, Bonjour publication, or PIN-less consent is allowed.
     pub fn start_local(port: u16) -> Result<Self, ProtocolError> {
@@ -278,13 +278,15 @@ fn local_socket() -> Result<tokio::net::TcpSocket, ProtocolError> {
         {
             let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes();
             let address = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in>() };
-            // Loopback VPNs use 10.7.0.2 or 10.7.0.0 as the phone-side tunnel address.
+            // Loopback VPNs give the phone a tunnel address inside 10.7.0.0/16 (for example 10.7.0.0,
+            // 10.7.0.2 or LocalDevVPN's 10.7.1.1). 10.7.0.1 is the reflected peer, never our own address.
+            let octets = address.sin_addr.s_addr.to_ne_bytes();
             if name.starts_with(b"utun")
-                && [[10, 7, 0, 2], [10, 7, 0, 0]]
-                    .contains(&address.sin_addr.s_addr.to_ne_bytes())
+                && octets[..2] == [10, 7]
+                && octets != [10, 7, 0, 1]
             {
                 let index = unsafe { libc::if_nametoindex(entry.ifa_name) };
-                let source = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
+                let source = Ipv4Addr::from(octets);
                 if interface.replace((index, source)).is_some() {
                     unsafe { libc::freeifaddrs(first) };
                     return Err(service_error());

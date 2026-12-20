@@ -98,7 +98,7 @@ Use only a phone you own or have permission to test. Before installing, check th
 
 ### Pair automatically on the phone
 
-Instead of importing a file, enable the loopback VPN, enter the current RemotePairing port and tap **Pair automatically (no file needed)**. The app reaches this iPhone's own RemotePairing service at `10.7.0.1` through the VPN, which must give the phone a tunnel address of `10.7.0.0` or `10.7.0.2`. When it asks for the pairing code, type the 6-digit code that iOS shows and tap **Submit code**. The host builds the record itself and stores it in the device-only Keychain; each attempt expires after 90 seconds. Keep the app open until it finishes. This path is experimental and has not been verified on a physical phone.
+Instead of importing a file, enable the loopback VPN, enter the current RemotePairing port and tap **Pair automatically (no file needed)**. The app reaches this iPhone's own RemotePairing service at `10.7.0.1` through the VPN, which must give the phone a tunnel address in `10.7.0.0/16` (LocalDevVPN uses `10.7.1.1`). When it asks for the pairing code, type the 6-digit code that iOS shows and tap **Submit code**. The host builds the record itself and stores it in the device-only Keychain; each attempt expires after 90 seconds. Keep the app open until it finishes. This path is experimental and has not been verified on a physical phone.
 
 ### Export and import a pairing record
 

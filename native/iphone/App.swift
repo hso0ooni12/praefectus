@@ -229,7 +229,7 @@ private final class PhoneHost: ObservableObject {
                 case .failure:
                     let tunnels = tunnelAddresses()
                     let found = tunnels.isEmpty ? "No VPN tunnel is active." : "Active tunnels: \(tunnels.joined(separator: ", "))."
-                    self.endAutoPairing("Could not start pairing. It needs a loopback VPN tunnel with the address 10.7.0.0 or 10.7.0.2. \(found) Turn the VPN on, tap Stop and revoke if a session is open, then try again.")
+                    self.endAutoPairing("Could not start pairing. It needs a loopback VPN tunnel with an address like 10.7.x.x (LocalDevVPN uses 10.7.1.1). \(found) Turn the VPN on, tap Stop and revoke if a session is open, then try again.")
                 }
             }
         }
