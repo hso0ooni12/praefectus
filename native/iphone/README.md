@@ -96,6 +96,10 @@ Use only a phone you own or have permission to test. Before installing, check th
 3. In **Build Settings**, set `PRAEFECTUS_RUST_LIB_DIR` to the absolute path of `target/aarch64-apple-ios/debug` in this checkout. Do not use the simulator library.
 4. Select the authorized iPhone as the destination. Sign and install the Debug app with Xcode.
 
+### Pair automatically on the phone
+
+Instead of importing a file, enable the loopback VPN, enter the current RemotePairing port and tap **Pair automatically (no file needed)**. The app reaches this iPhone's own RemotePairing service at `10.7.0.1` through the VPN. When it asks for the pairing code, type the 6-digit code that iOS shows and tap **Submit code**. The host builds the record itself and stores it in the device-only Keychain; each attempt expires after 90 seconds. Keep the app open until it finishes. This path is experimental and has not been verified on a physical phone.
+
 ### Export and import a pairing record
 
 The public setup PIN does not authenticate the device. Setup relies on the trusted computer, its USB service, and the physical USB connection. There is no network setup fallback.

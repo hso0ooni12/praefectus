@@ -95,8 +95,12 @@ private final class PairingPicker: NSObject, UIDocumentPickerDelegate {
 
 @MainActor
 private final class PhoneHost: ObservableObject {
-    @Published var status = "Not connected. Import a real RemotePairing plist and enable your loopback VPN."
+    @Published var status = "Not connected. Pair automatically (or import a RemotePairing plist) and enable your loopback VPN."
     private let pairingPicker = PairingPicker()
+    @Published var pairingActive = false
+    @Published var pinRequested = false
+    private var pairingSession: UUID?
+    private var pairingID: String?
     @Published var busy = false
     @Published var connected = false
     @Published var screen: UIImage?
@@ -125,13 +129,19 @@ private final class PhoneHost: ObservableObject {
     func importPairing(_ url: URL) {
         let granted = url.startAccessingSecurityScopedResource()
         defer { if granted { url.stopAccessingSecurityScopedResource() } }
-        // Names only the failing step; never include file contents or error detail that could hold credentials.
-        var stage = "reading the file"
         do {
             let file = try FileHandle(forReadingFrom: url)
             defer { try? file.close() }
-            let data = try file.read(upToCount: 65537) ?? Data()
-            stage = "checking the file size (maximum 64 KB)"
+            store(pairing: try file.read(upToCount: 65537) ?? Data())
+        } catch { status = "Could not import pairing while reading the file. No credentials were changed." }
+    }
+
+    /// Validates a pairing record and stores it in the device-only Keychain.
+    /// Names only the failing step; never include file contents or error detail that could hold credentials.
+    @discardableResult
+    private func store(pairing data: Data) -> Bool {
+        var stage = "checking the record size (maximum 64 KB)"
+        do {
             guard !data.isEmpty, data.count <= 65536 else { throw HostError.unavailable }
             // Normalize binary plists to XML; the Rust bridge never logs credentials.
             stage = "parsing the property list"
@@ -144,7 +154,155 @@ private final class PhoneHost: ObservableObject {
             stage = "saving to the Keychain"
             try Credentials.save("pairing", xml)
             status = "Pairing stored in this device’s Keychain. Connect when the VPN is ready."
-        } catch { status = "Could not import pairing while \(stage). No credentials were changed." }
+            return true
+        } catch {
+            status = "Could not import pairing while \(stage). No credentials were changed."
+            return false
+        }
+    }
+
+    // MARK: Automatic pairing
+    // The Rust host connects to this iPhone's own RemotePairing service through the loopback VPN
+    // (10.7.0.1:port), the owner types the 6-digit code iOS shows, and the host builds the record itself.
+
+    func startAutoPairing(port: String) {
+        guard !busy, !pairingActive else { return }
+        if connected {
+            status = "Tap Stop and revoke before pairing again."
+            return
+        }
+        guard let port = UInt16(port), port > 0 else {
+            status = "Enter the current RemotePairing port first."
+            return
+        }
+        busy = true
+        pairingActive = true
+        pinRequested = false
+        phoneBegin()
+        let session = UUID()
+        pairingSession = session
+        pairingID = nil
+        background = UIApplication.shared.beginBackgroundTask(withName: "Automatic pairing") { [weak self] in
+            self?.endAutoPairing("Pairing stopped because iOS suspended the app. Keep Praefectus open and try again.")
+        }
+        status = "Starting automatic pairing through the loopback VPN…"
+        queue.async { [weak self] in
+            let result = Result { try bridge(["command": "start_local_pairing", "port": Int(port)]) }
+            DispatchQueue.main.async {
+                guard let self, self.pairingSession == session else {
+                    // Cancelled while starting: release the attempt the host just created.
+                    if case .success(let data) = result, let id = data["identifier"] as? String {
+                        DispatchQueue.global().async { _ = try? bridge(["command": "cancel_pairing", "identifier": id]) }
+                    }
+                    return
+                }
+                switch result {
+                case .success(let data):
+                    guard let id = data["identifier"] as? String else {
+                        self.endAutoPairing("Could not start pairing.")
+                        return
+                    }
+                    self.pairingID = id
+                    self.status = "Connecting to this iPhone’s pairing service through the loopback VPN…"
+                    self.pollAutoPairing(session)
+                case .failure:
+                    self.endAutoPairing("Could not start pairing. Turn on the loopback VPN, check the RemotePairing port, and make sure nothing else is running.")
+                }
+            }
+        }
+    }
+
+    func submitPairingPin(_ pin: String) {
+        guard pinRequested, let id = pairingID, let session = pairingSession else { return }
+        guard pin.utf8.count == 6, pin.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            status = "The pairing code must be exactly 6 digits."
+            return
+        }
+        pinRequested = false
+        status = "Verifying the code with the iPhone…"
+        queue.async { [weak self] in
+            let result = Result { try bridge(["command": "submit_local_pairing_pin", "identifier": id, "pin": pin]) }
+            DispatchQueue.main.async {
+                guard let self, self.pairingSession == session else { return }
+                if case .failure = result {
+                    self.endAutoPairing("The code could not be submitted. Tap the pairing button to start again.")
+                }
+            }
+        }
+    }
+
+    func cancelAutoPairing() {
+        guard pairingActive else { return }
+        endAutoPairing("Pairing cancelled.")
+    }
+
+    private func pollAutoPairing(_ session: UUID) {
+        guard pairingSession == session, let id = pairingID else { return }
+        queue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            let result = Result { try bridge(["command": "poll_pairing", "identifier": id]) }
+            DispatchQueue.main.async {
+                guard let self, self.pairingSession == session else { return }
+                switch result {
+                case .success(let update): self.handlePairingUpdate(update, session: session)
+                case .failure:
+                    self.endAutoPairing("Pairing stopped unexpectedly. Check the loopback VPN and the RemotePairing port, then try again.")
+                }
+            }
+        }
+    }
+
+    private func handlePairingUpdate(_ update: [String: Any], session: UUID) {
+        if let record = update["record"] as? String {
+            finishAutoPairing(record)
+        } else if update["expired"] as? Bool == true {
+            endAutoPairing("Pairing timed out after 90 seconds. Tap the pairing button to try again.")
+        } else if let rejection = update["rejection"] as? [String: Any] {
+            let reason = rejection["reason"] as? String ?? "unknown"
+            let retry = (rejection["retry_after_seconds"] as? Int).map { " Try again in \($0) seconds." } ?? ""
+            endAutoPairing("The iPhone rejected pairing (\(reason)).\(retry)")
+        } else if let failure = update["failure"] as? [String: Any] {
+            let stage = failure["stage"] as? String ?? "an unknown step"
+            let reason = failure["reason"] as? String ?? "unknown"
+            endAutoPairing("Pairing failed during \(stage) (\(reason)). Check that the loopback VPN is on and the RemotePairing port is current.")
+        } else {
+            if update["pin_required"] as? Bool == true {
+                pinRequested = true
+                status = "Enter the 6-digit pairing code that iOS is showing, then tap Submit code."
+            } else if update["handshake"] as? Bool == true {
+                status = "Handshake accepted. Waiting for the iPhone to ask for its pairing code…"
+            } else if update["connected"] as? Bool == true {
+                status = "Reached this iPhone’s pairing service. Starting the handshake…"
+            }
+            pollAutoPairing(session)
+        }
+    }
+
+    private func finishAutoPairing(_ hex: String) {
+        // The host already dropped the attempt when it returned the record, so only local state is reset.
+        resetAutoPairing()
+        guard let record = Data(hex: hex) else {
+            status = "The iPhone returned a pairing record that could not be read. Try pairing again."
+            return
+        }
+        if store(pairing: record) {
+            status = "Paired automatically. The record is in this device’s Keychain. Tap Connect to this iPhone."
+        }
+    }
+
+    private func resetAutoPairing() {
+        pairingSession = nil
+        pairingID = nil
+        pairingActive = false
+        pinRequested = false
+        busy = false
+        endBackgroundTask()
+    }
+
+    private func endAutoPairing(_ message: String) {
+        let id = pairingID
+        resetAutoPairing()
+        if let id { queue.async { _ = try? bridge(["command": "cancel_pairing", "identifier": id]) } }
+        status = message
     }
 
     func connect(port: String) {
@@ -242,6 +400,7 @@ private final class PhoneHost: ObservableObject {
     }
 
     func revoke() {
+        cancelAutoPairing()
         cancel()
         revoked = true
         authorizedUntil = nil
@@ -308,6 +467,7 @@ struct PraefectusPhoneApp: App {
 private struct PhoneView: View {
     @StateObject private var host = PhoneHost()
     @State private var port = "49152"
+    @State private var pairingPin = ""
     @State private var operation = "Tap"
     @State private var x = ""
     @State private var y = ""
@@ -325,6 +485,19 @@ private struct PhoneView: View {
                     Text(host.status).accessibilityIdentifier("phone-status")
                 }
                 Section("Device setup") {
+                    Button("Pair automatically (no file needed)") { host.startAutoPairing(port: port) }
+                        .disabled(host.busy || host.connected)
+                    if host.pairingActive {
+                        if host.pinRequested {
+                            TextField("6-digit pairing code", text: $pairingPin).keyboardType(.numberPad)
+                                .textContentType(.oneTimeCode).autocorrectionDisabled()
+                            Button("Submit code") {
+                                host.submitPairingPin(pairingPin)
+                                pairingPin = ""
+                            }.disabled(pairingPin.utf8.count != 6)
+                        }
+                        Button("Cancel pairing", role: .destructive) { host.cancelAutoPairing() }
+                    }
                     Button("Import pairing plist") { host.pickPairing() }.disabled(host.busy)
                     LabeledContent("RemotePairing port") {
                         TextField("Port", text: $port).keyboardType(.numberPad)
