@@ -61,9 +61,42 @@ private extension Data {
     }
 }
 
+/// Presents the system document picker straight from UIKit. SwiftUI's `fileImporter` can silently ignore
+/// the chosen file when other presentation modifiers share its view or the app was re-signed. `asCopy`
+/// hands us a private copy inside the app container, so no security-scoped access is needed.
+@MainActor
+private final class PairingPicker: NSObject, UIDocumentPickerDelegate {
+    private var onPick: ((URL) -> Void)?
+
+    func present(onPick: @escaping (URL) -> Void) -> Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first,
+              let window = scene.keyWindow ?? scene.windows.first,
+              var top = window.rootViewController else { return false }
+        while let next = top.presentedViewController { top = next }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = self
+        self.onPick = onPick
+        top.present(picker, animated: true)
+        return true
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let handler = onPick
+        onPick = nil
+        if let url = urls.first { handler?(url) }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        onPick = nil
+    }
+}
+
 @MainActor
 private final class PhoneHost: ObservableObject {
     @Published var status = "Not connected. Import a real RemotePairing plist and enable your loopback VPN."
+    private let pairingPicker = PairingPicker()
     @Published var busy = false
     @Published var connected = false
     @Published var screen: UIImage?
@@ -79,23 +112,39 @@ private final class PhoneHost: ObservableObject {
             .appendingPathComponent("Praefectus", isDirectory: true)
     }
 
+    func pickPairing() {
+        guard !busy else { return }
+        let opened = pairingPicker.present { [weak self] url in
+            self?.importPairing(url)
+            // The picker copy holds credentials; do not leave it in the app's temporary folder.
+            try? FileManager.default.removeItem(at: url)
+        }
+        if !opened { status = "Could not open the file picker. Close and reopen the app, then try again." }
+    }
+
     func importPairing(_ url: URL) {
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        // Names only the failing step; never include file contents or error detail that could hold credentials.
+        var stage = "reading the file"
         do {
-            let granted = url.startAccessingSecurityScopedResource()
-            defer { if granted { url.stopAccessingSecurityScopedResource() } }
             let file = try FileHandle(forReadingFrom: url)
             defer { try? file.close() }
             let data = try file.read(upToCount: 65537) ?? Data()
-            guard data.count <= 65536 else { throw HostError.unavailable }
+            stage = "checking the file size (maximum 64 KB)"
+            guard !data.isEmpty, data.count <= 65536 else { throw HostError.unavailable }
             // Normalize binary plists to XML; the Rust bridge never logs credentials.
+            stage = "parsing the property list"
             let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
             let xml = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             guard xml.count <= 65536, let pairing = String(data: xml, encoding: .utf8)
             else { throw HostError.unavailable }
+            stage = "validating the pairing record (it must be a current RemotePairing record, not a lockdown plist)"
             _ = try bridge(["command": "validate_pairing", "pairing_plist": pairing])
+            stage = "saving to the Keychain"
             try Credentials.save("pairing", xml)
             status = "Pairing stored in this device’s Keychain. Connect when the VPN is ready."
-        } catch { status = "Could not import pairing. No credentials were changed." }
+        } catch { status = "Could not import pairing while \(stage). No credentials were changed." }
     }
 
     func connect(port: String) {
@@ -258,7 +307,6 @@ struct PraefectusPhoneApp: App {
 
 private struct PhoneView: View {
     @StateObject private var host = PhoneHost()
-    @State private var importing = false
     @State private var port = "49152"
     @State private var operation = "Tap"
     @State private var x = ""
@@ -277,7 +325,7 @@ private struct PhoneView: View {
                     Text(host.status).accessibilityIdentifier("phone-status")
                 }
                 Section("Device setup") {
-                    Button("Import pairing plist") { importing = true }.disabled(host.busy)
+                    Button("Import pairing plist") { host.pickPairing() }.disabled(host.busy)
                     LabeledContent("RemotePairing port") {
                         TextField("Port", text: $port).keyboardType(.numberPad)
                             .multilineTextAlignment(.trailing).accessibilityLabel("RemotePairing port")
@@ -319,9 +367,6 @@ private struct PhoneView: View {
             .navigationTitle("Praefectus iPhone")
             .confirmationDialog("Run this action?", isPresented: $confirming, titleVisibility: .visible) {
                 Button("Authorize this action") { execute() }
-            }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
-                if case .success(let url) = result { host.importPairing(url) }
             }
         }
     }
