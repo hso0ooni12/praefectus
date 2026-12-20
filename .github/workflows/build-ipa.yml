@@ -1,0 +1,112 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: iPhone device build (unsigned)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal
+
+      - name: Install cargo-eqswift
+        run: cargo install cargo-eqswift --locked --version 0.2.0
+
+      - name: Build device app (unsigned)
+        run: |
+          set -o pipefail
+          bash native/iphone/build.sh aarch64-apple-ios 2>&1 | tee build.log
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          app="target/iphone-xcode/Build/Products/Debug-iphoneos/PraefectusPhone.app"
+          test -d "$app"
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$app" out/Payload/
+          (cd out && zip -qry Praefectus-unsigned.ipa Payload)
+          ls -l out/Praefectus-unsigned.ipa
+
+      - name: Inspect IPA
+        run: |
+          set +e
+          bin="out/Payload/PraefectusPhone.app/PraefectusPhone"
+          {
+            echo "== Info.plist"
+            plutil -p out/Payload/PraefectusPhone.app/Info.plist | grep -E 'CFBundleIdentifier|CFBundleDisplayName|MinimumOSVersion|CFBundleShortVersionString|DTPlatformName'
+            echo "== lipo"
+            lipo -info "$bin"
+            echo "== vtool"
+            xcrun vtool -show-build "$bin" | grep -E 'platform|minos|sdk'
+            echo "== codesign"
+            codesign -dv "$bin" 2>&1 | head -3
+            echo "== ipa"
+            ls -l out/Praefectus-unsigned.ipa
+            unzip -l out/Praefectus-unsigned.ipa | tail -1
+          } 2>&1 | tee out/inspect.txt
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Praefectus-unsigned-ipa
+          path: out/Praefectus-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete praefectus-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create praefectus-latest out/Praefectus-unsigned.ipa \
+            --title "Praefectus unsigned IPA" \
+            --notes "Unsigned Debug build of native/iphone (PraefectusPhone), built from ${GITHUB_SHA}. Re-sign it before installing." \
+            --target "${GITHUB_SHA}"
+
+      - name: Publish build output branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set +e
+          pub="$RUNNER_TEMP/pub"
+          rm -rf "$pub" && mkdir -p "$pub"
+          echo "status=$JOB_STATUS run=$GITHUB_RUN_ID sha=$GITHUB_SHA" > "$pub/status.txt"
+          [ -f build.log ] && tail -n 400 build.log > "$pub/build.log.tail"
+          [ -f build.log ] && grep -n -E 'error[:\[]|error:|FAILED|BUILD FAILED' build.log | head -60 > "$pub/build.errors.txt"
+          [ -f out/inspect.txt ] && cp out/inspect.txt "$pub/"
+          if [ -f out/Praefectus-unsigned.ipa ]; then
+            size=$(stat -f%z out/Praefectus-unsigned.ipa)
+            echo "ipa_bytes=$size" >> "$pub/status.txt"
+            if [ "$size" -le 95000000 ]; then
+              cp out/Praefectus-unsigned.ipa "$pub/"
+            else
+              split -b 90m out/Praefectus-unsigned.ipa "$pub/Praefectus-unsigned.ipa.part-"
+              echo "split=yes" >> "$pub/status.txt"
+            fi
+          fi
+          cd "$pub"
+          git init -q -b build-output
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Build output for run ${GITHUB_RUN_ID}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" build-output
