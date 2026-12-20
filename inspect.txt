@@ -1,0 +1,17 @@
+== Info.plist
+  "CFBundleDisplayName" => "Praefectus"
+  "CFBundleIdentifier" => "org.praefectus.iphone.reference"
+  "CFBundleShortVersionString" => "0.1.0"
+  "DTPlatformName" => "iphoneos"
+  "MinimumOSVersion" => "18.0"
+== lipo
+Non-fat file: out/Payload/PraefectusPhone.app/PraefectusPhone is architecture: arm64
+== vtool
+ platform IOS
+    minos 18.0
+      sdk 26.5
+== codesign
+out/Payload/PraefectusPhone.app/PraefectusPhone: code object is not signed at all
+== ipa
+-rw-r--r--  1 runner  staff  10541612 Dec 20 08:33 out/Praefectus-unsigned.ipa
+ 43677905                     7 files

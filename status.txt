@@ -1,0 +1,2 @@
+status=success run=50602026500 sha=3a3fe910420018cacefda1b56361ce10972bff02
+ipa_bytes=10541612
