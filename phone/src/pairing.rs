@@ -115,7 +115,7 @@ impl IphonePairing {
     }
 
     /// Initiate pairing with this device through the host's packet-reflecting VPN.
-    /// The trusted host must run its own non-forwarding tunnel (10.7.0.2 -> 10.7.0.1).
+    /// The trusted host must run its own non-forwarding tunnel (10.7.0.2 or 10.7.0.0 -> 10.7.0.1).
     /// The socket is bound to that tunnel interface; it must never fall back to the LAN.
     /// No caller-selected address, Bonjour publication, or PIN-less consent is allowed.
     pub fn start_local(port: u16) -> Result<Self, ProtocolError> {
@@ -278,11 +278,14 @@ fn local_socket() -> Result<tokio::net::TcpSocket, ProtocolError> {
         {
             let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes();
             let address = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in>() };
+            // Loopback VPNs use 10.7.0.2 or 10.7.0.0 as the phone-side tunnel address.
             if name.starts_with(b"utun")
-                && address.sin_addr.s_addr == u32::from_ne_bytes([10, 7, 0, 2])
+                && [[10, 7, 0, 2], [10, 7, 0, 0]]
+                    .contains(&address.sin_addr.s_addr.to_ne_bytes())
             {
                 let index = unsafe { libc::if_nametoindex(entry.ifa_name) };
-                if interface.replace(index).is_some() {
+                let source = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
+                if interface.replace((index, source)).is_some() {
                     unsafe { libc::freeifaddrs(first) };
                     return Err(service_error());
                 }
@@ -291,8 +294,8 @@ fn local_socket() -> Result<tokio::net::TcpSocket, ProtocolError> {
         cursor = entry.ifa_next;
     }
     unsafe { libc::freeifaddrs(first) };
-    let index = interface
-        .filter(|index| *index != 0)
+    let (index, source) = interface
+        .filter(|(index, _)| *index != 0)
         .ok_or_else(service_error)?;
     let socket = tokio::net::TcpSocket::new_v4().map_err(|_| service_error())?;
     // Binding both the interface and source prevents a stopped VPN from routing setup to a LAN peer.
@@ -309,7 +312,7 @@ fn local_socket() -> Result<tokio::net::TcpSocket, ProtocolError> {
         return Err(service_error());
     }
     socket
-        .bind((Ipv4Addr::new(10, 7, 0, 2), 0).into())
+        .bind((source, 0).into())
         .map_err(|_| service_error())?;
     Ok(socket)
 }

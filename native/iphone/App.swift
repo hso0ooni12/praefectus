@@ -15,6 +15,27 @@ private func bridge(_ object: [String: Any]) throws -> [String: Any] {
     return result
 }
 
+/// Lists active VPN tunnel interfaces and their IPv4 addresses (for example "utun4 10.7.0.0").
+/// Only interface names and addresses are read; nothing is sent anywhere.
+private func tunnelAddresses() -> [String] {
+    var first: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&first) == 0 else { return [] }
+    defer { freeifaddrs(first) }
+    var found: [String] = []
+    var cursor = first
+    while let entry = cursor {
+        let name = String(cString: entry.pointee.ifa_name)
+        if name.hasPrefix("utun"), entry.pointee.ifa_flags & UInt32(IFF_UP) != 0,
+           let address = entry.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET) {
+            let raw = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr.s_addr
+            let octets = withUnsafeBytes(of: raw) { Array($0) }
+            found.append("\(name) \(octets.map { String($0) }.joined(separator: "."))")
+        }
+        cursor = entry.pointee.ifa_next
+    }
+    return found
+}
+
 private enum Credentials {
     static func load(_ name: String) -> Data? {
         var output: CFTypeRef?
@@ -206,7 +227,9 @@ private final class PhoneHost: ObservableObject {
                     self.status = "Connecting to this iPhone’s pairing service through the loopback VPN…"
                     self.pollAutoPairing(session)
                 case .failure:
-                    self.endAutoPairing("Could not start pairing. Turn on the loopback VPN, check the RemotePairing port, and make sure nothing else is running.")
+                    let tunnels = tunnelAddresses()
+                    let found = tunnels.isEmpty ? "No VPN tunnel is active." : "Active tunnels: \(tunnels.joined(separator: ", "))."
+                    self.endAutoPairing("Could not start pairing. It needs a loopback VPN tunnel with the address 10.7.0.0 or 10.7.0.2. \(found) Turn the VPN on, tap Stop and revoke if a session is open, then try again.")
                 }
             }
         }
