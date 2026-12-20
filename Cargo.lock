@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "praefectus"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "accessibility-sys",
  "core-foundation",
@@ -1277,7 +1277,7 @@ dependencies = [
 
 [[package]]
 name = "praefectus-phone"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
