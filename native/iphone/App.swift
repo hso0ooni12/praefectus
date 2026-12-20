@@ -114,12 +114,40 @@ private final class PairingPicker: NSObject, UIDocumentPickerDelegate {
     }
 }
 
+/// Advertises the temporary iOS 27 "pairable host" Bonjour service for an attempt started by the Rust host.
+/// The service is published on the phone itself, so the attempt does not depend on Wi-Fi.
+private final class PairingAdvertiser: NSObject, NetServiceDelegate {
+    private var service: NetService?
+    var onFailure: ((Int) -> Void)?
+
+    func publish(name: String, port: Int, txt: [String: String]) {
+        stop()
+        let service = NetService(domain: "", type: "_remotepairing-pairable-host._tcp.", name: name, port: Int32(port))
+        service.delegate = self
+        _ = service.setTXTRecord(NetService.data(fromTXTRecord: txt.mapValues { Data($0.utf8) }))
+        service.publish()
+        self.service = service
+    }
+
+    func stop() {
+        service?.delegate = nil
+        service?.stop()
+        service = nil
+    }
+
+    func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
+        onFailure?(errorDict["NSNetServicesErrorCode"]?.intValue ?? 0)
+    }
+}
+
 @MainActor
 private final class PhoneHost: ObservableObject {
     @Published var status = "Not connected. Pair automatically (or import a RemotePairing plist) and enable your loopback VPN."
     private let pairingPicker = PairingPicker()
     @Published var pairingActive = false
     @Published var pinRequested = false
+    @Published var pairingCode: String?
+    private let advertiser = PairingAdvertiser()
     private var pairingSession: UUID?
     private var pairingID: String?
     @Published var busy = false
@@ -235,6 +263,58 @@ private final class PhoneHost: ObservableObject {
         }
     }
 
+    /// iOS 27 flow: this app advertises itself as a pairable host and shows a code; the owner picks the host
+    /// in Developer Mode settings and types the code there. No VPN, port or Wi-Fi is involved.
+    func startHostPairing() {
+        guard !busy, !pairingActive else { return }
+        if connected {
+            status = "Tap Stop and revoke before pairing again."
+            return
+        }
+        busy = true
+        pairingActive = true
+        pinRequested = false
+        pairingCode = nil
+        phoneBegin()
+        let session = UUID()
+        pairingSession = session
+        pairingID = nil
+        background = UIApplication.shared.beginBackgroundTask(withName: "Developer Mode pairing") { [weak self] in
+            self?.endAutoPairing("Pairing stopped because iOS suspended the app. Switch between Settings and Praefectus quickly and try again.")
+        }
+        status = "Starting pairing…"
+        queue.async { [weak self] in
+            let result = Result { try bridge(["command": "start_pairing"]) }
+            DispatchQueue.main.async {
+                guard let self, self.pairingSession == session else {
+                    // Cancelled while starting: release the attempt the host just created.
+                    if case .success(let data) = result, let id = data["identifier"] as? String {
+                        DispatchQueue.global().async { _ = try? bridge(["command": "cancel_pairing", "identifier": id]) }
+                    }
+                    return
+                }
+                switch result {
+                case .success(let data):
+                    guard let id = data["identifier"] as? String, let port = data["port"] as? Int,
+                          let txt = data["txt"] as? [String: String] else {
+                        self.endAutoPairing("Could not start pairing.")
+                        return
+                    }
+                    self.pairingID = id
+                    self.advertiser.onFailure = { [weak self] code in
+                        self?.endAutoPairing("Could not publish the pairing service (error \(code)). Allow Local Network access for Praefectus in Settings, then try again.")
+                    }
+                    self.advertiser.publish(name: id, port: port, txt: txt)
+                    let host = txt["name"] ?? "Praefectus"
+                    self.status = "Open Settings → Privacy & Security → Developer Mode and choose “\(host)”. The code to enter there appears here."
+                    self.pollAutoPairing(session)
+                case .failure:
+                    self.endAutoPairing("Could not start pairing. Tap Stop and revoke if a session is open, then try again.")
+                }
+            }
+        }
+    }
+
     func submitPairingPin(_ pin: String) {
         guard pinRequested, let id = pairingID, let session = pairingSession else { return }
         guard pin.utf8.count == 6, pin.utf8.allSatisfy({ (48...57).contains($0) }) else {
@@ -288,13 +368,18 @@ private final class PhoneHost: ObservableObject {
             let reason = failure["reason"] as? String ?? "unknown"
             endAutoPairing("Pairing failed during \(stage) (\(reason)). Check that the loopback VPN is on and the RemotePairing port is current.")
         } else {
-            if update["pin_required"] as? Bool == true {
+            if let code = update["pin"] as? String {
+                pairingCode = code
+                status = "Enter the code shown below in Developer Mode settings. It expires within 90 seconds of starting."
+            } else if update["pin_required"] as? Bool == true {
                 pinRequested = true
                 status = "Enter the 6-digit pairing code that iOS is showing, then tap Submit code."
             } else if update["handshake"] as? Bool == true {
                 status = "Handshake accepted. Waiting for the iPhone to ask for its pairing code…"
             } else if update["connected"] as? Bool == true {
-                status = "Reached this iPhone’s pairing service. Starting the handshake…"
+                status = pairingCode == nil && !pinRequested
+                    ? "Connected. Starting the handshake…"
+                    : status
             }
             pollAutoPairing(session)
         }
@@ -317,6 +402,9 @@ private final class PhoneHost: ObservableObject {
         pairingID = nil
         pairingActive = false
         pinRequested = false
+        pairingCode = nil
+        advertiser.onFailure = nil
+        advertiser.stop()
         busy = false
         endBackgroundTask()
     }
@@ -508,9 +596,16 @@ private struct PhoneView: View {
                     Text(host.status).accessibilityIdentifier("phone-status")
                 }
                 Section("Device setup") {
-                    Button("Pair automatically (no file needed)") { host.startAutoPairing(port: port) }
+                    Button("Pair via Developer Mode (iOS 27, no Wi-Fi needed)") { host.startHostPairing() }
+                        .disabled(host.busy || host.connected)
+                    Button("Pair through loopback VPN") { host.startAutoPairing(port: port) }
                         .disabled(host.busy || host.connected)
                     if host.pairingActive {
+                        if let code = host.pairingCode {
+                            LabeledContent("Pairing code") {
+                                Text(code).font(.system(.title, design: .monospaced)).bold()
+                            }
+                        }
                         if host.pinRequested {
                             TextField("6-digit pairing code", text: $pairingPin).keyboardType(.numberPad)
                                 .textContentType(.oneTimeCode).autocorrectionDisabled()

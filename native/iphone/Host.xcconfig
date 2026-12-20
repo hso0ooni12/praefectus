@@ -5,6 +5,7 @@ ALWAYS_SEARCH_USER_PATHS = NO
 SWIFT_VERSION = 5.0
 SWIFT_INCLUDE_PATHS = $(inherited) "$(PRAEFECTUS_RUST_LIB_DIR)/PraefectusHost"
 GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_FILE = $(SRCROOT)/Info-extra.plist
 INFOPLIST_KEY_CFBundleDisplayName = Praefectus
 INFOPLIST_KEY_UILaunchScreen_Generation = YES
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES

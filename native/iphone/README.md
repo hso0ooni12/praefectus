@@ -96,6 +96,10 @@ Use only a phone you own or have permission to test. Before installing, check th
 3. In **Build Settings**, set `PRAEFECTUS_RUST_LIB_DIR` to the absolute path of `target/aarch64-apple-ios/debug` in this checkout. Do not use the simulator library.
 4. Select the authorized iPhone as the destination. Sign and install the Debug app with Xcode.
 
+### Pair through Developer Mode on iOS 27
+
+Tap **Pair via Developer Mode (iOS 27, no Wi-Fi needed)**. The app advertises a temporary pairable host on the phone itself, so Wi-Fi, a VPN and a port are not needed. Open Settings, go to Privacy & Security, then Developer Mode, and choose the host named in the app. Enter the pairing code the app shows there, and switch back quickly: each attempt expires after 90 seconds and iOS suspends the app soon after it leaves the foreground. The first attempt asks for Local Network access. Experimental and not verified on a physical phone.
+
 ### Pair automatically on the phone
 
 Instead of importing a file, enable the loopback VPN, enter the current RemotePairing port and tap **Pair automatically (no file needed)**. The app reaches this iPhone's own RemotePairing service at `10.7.0.1` through the VPN, which must give the phone a tunnel address in `10.7.0.0/16` (LocalDevVPN uses `10.7.1.1`). When it asks for the pairing code, type the 6-digit code that iOS shows and tap **Submit code**. The host builds the record itself and stores it in the device-only Keychain; each attempt expires after 90 seconds. Keep the app open until it finishes. This path is experimental and has not been verified on a physical phone.
