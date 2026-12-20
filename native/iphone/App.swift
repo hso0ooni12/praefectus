@@ -522,6 +522,24 @@ private final class PhoneHost: ObservableObject {
         status = "Session revoked. Inspect any interrupted effect before reconnecting."
     }
 
+    /// Explains a failed operation. A stage between 1 and 6 means a connection attempt stopped at that step.
+    private static func failureMessage(stage: Int) -> String {
+        let steps = [
+            1: "reaching the phone’s pairing service at 10.7.0.1. Check that the loopback VPN is on and that the RemotePairing port is current",
+            2: "the RemotePairing handshake",
+            3: "verifying the stored pairing. If this repeats, pair again",
+            4: "opening the developer tunnel",
+            5: "finding developer services. Check that the developer disk image is mounted",
+            6: "opening the screen capture service",
+        ]
+        guard let step = steps[stage] else {
+            return "Operation unavailable. Verify VPN, pairing, developer image and services; reconnect after a transport failure."
+        }
+        let tunnelActive = tunnelAddresses().contains { $0.contains(" 10.7.") }
+        let vpn = stage == 1 && !tunnelActive ? " No loopback VPN tunnel (10.7.x.x) is active right now: turn on LocalDevVPN first." : ""
+        return "Connection failed while \(step).\(vpn)"
+    }
+
     private func endBackgroundTask() {
         let task = background
         background = .invalid
@@ -560,7 +578,7 @@ private final class PhoneHost: ObservableObject {
                         self.screen = UIImage(contentsOfFile: self.directory.appendingPathComponent("screen.png").path)
                     }
                 case .failure:
-                    self.status = "Operation unavailable. Verify VPN, pairing, developer image and services; reconnect after a transport failure."
+                    self.status = Self.failureMessage(stage: Int(phoneStage()))
                 }
                 self.endBackgroundTask()
             }
